@@ -83,6 +83,12 @@ if (USE_GSTREAMER)
         WebProcess/GPU/media/gstreamer/VideoLayerRemoteGStreamer.cpp
     )
 
+    if (ENABLE_WEB_AUDIO)
+        list(APPEND WebKit_SOURCES
+            GPUProcess/media/RemoteAudioDestinationManager.cpp
+        )
+    endif ()
+
     list(APPEND WebKit_SYSTEM_INCLUDE_DIRECTORIES
         ${GSTREAMER_INCLUDE_DIRS}
         ${GSTREAMER_BASE_INCLUDE_DIRS}
@@ -98,6 +104,18 @@ if (USE_GSTREAMER)
         ${GSTREAMER_LIBRARIES}
         ${GSTREAMER_PBUTILS_LIBRARIES}
     )
+
+    if (ENABLE_WEB_AUDIO)
+        list(APPEND WebKit_SYSTEM_INCLUDE_DIRECTORIES
+            ${GSTREAMER_AUDIO_INCLUDE_DIRS}
+            ${GSTREAMER_FFT_INCLUDE_DIRS}
+        )
+
+        list(APPEND WebKit_LIBRARIES
+            ${GSTREAMER_AUDIO_LIBRARIES}
+            ${GSTREAMER_FFT_LIBRARIES}
+        )
+    endif ()
 else ()
     list(APPEND WebKit_SOURCES
         GPUProcess/media/win/RemoteMediaPlayerProxyWin.cpp

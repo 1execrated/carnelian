@@ -26,7 +26,12 @@
 #include "config.h"
 #include "SessionHost.h"
 
+#include <wtf/MonotonicTime.h>
 #include <wtf/NeverDestroyed.h>
+#include <wtf/Seconds.h>
+#include <wtf/Threading.h>
+#include <chrono>
+#include <thread>
 #include <wtf/UUID.h>
 #include <wtf/text/MakeString.h>
 
@@ -175,7 +180,16 @@ void SessionHost::connectToBrowser(Function<void (std::optional<String> error)>&
     } else
         m_isRemoteBrowser = true;
 
-    m_clientID = connectInet(targetIp.utf8(), targetPort);
+    // the browser may still be initializing when the process is launched, give it a few seconds
+    // before calling the connection dead, the gstreamer linked ui process starts slower.
+    auto deadline = MonotonicTime::now() + Seconds(10);
+    do {
+        m_clientID = connectInet(targetIp.utf8(), targetPort);
+        if (m_clientID)
+            break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    } while (MonotonicTime::now() < deadline);
+
     if (!m_clientID)
         completionHandler(makeString(targetIp.utf8().span(), ':', targetPort, " is not reachable."_s));
     else

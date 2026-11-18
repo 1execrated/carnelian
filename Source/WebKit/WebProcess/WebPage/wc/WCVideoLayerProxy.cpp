@@ -36,8 +36,36 @@ WCVideoLayerProxy::WCVideoLayerProxy()
     if (!identifier)
         return;
     m_identifier = identifier;
+    m_lastIdentifier = identifier;
     addContentBufferIdentifier(identifier);
     WTFLogAlways("WCVideoLayerProxy: gpu side layer ready, identifier %llu", static_cast<unsigned long long>(identifier));
+}
+
+Vector<uint64_t> WCVideoLayerProxy::takeContentBufferIdentifiers()
+{
+    // the first handoff uses the identifier from the create message, after the scene consumed it ask
+    // for a fresh one, the gpu process keeps handing the same buffer identifier back after release.
+    auto identifiers = WebCore::WCPlatformLayer::takeContentBufferIdentifiers();
+    if (!identifiers.isEmpty() || !m_identifier)
+        return identifiers;
+    auto& connection = WebProcess::singleton().ensureGPUProcessConnection().connection();
+    auto sendResult = connection.sendSync(Messages::GPUConnectionToWebProcess::AcquireWCVideoLayerIdentifier(m_identifier), { });
+    if (!sendResult.succeeded())
+        return identifiers;
+    auto [newIdentifier] = sendResult.reply();
+    if (newIdentifier) {
+        identifiers.append(newIdentifier);
+        m_lastIdentifier = newIdentifier;
+    }
+    return identifiers;
+}
+
+void WCVideoLayerProxy::updateVideoFrame(uint64_t sharedHandle, const WebCore::IntSize& size, uint32_t sequence)
+{
+    if (!m_identifier || !sharedHandle)
+        return;
+    if (auto* connection = WebProcess::singleton().existingGPUProcessConnection())
+        connection->connection().send(Messages::GPUConnectionToWebProcess::UpdateWCVideoLayerTexture(m_identifier, sharedHandle, size, sequence), 0);
 }
 
 WCVideoLayerProxy::~WCVideoLayerProxy()

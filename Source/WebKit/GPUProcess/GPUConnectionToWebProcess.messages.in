@@ -69,6 +69,8 @@ messages -> GPUConnectionToWebProcess WantsDispatchMessage {
     ReleaseWCLayerTreeHost(WebKit::WCLayerTreeHostIdentifier identifier) AllowedWhenWaitingForSyncReply
 #if USE(GSTREAMER)
     CreateWCVideoLayer(WebCore::FloatSize size) -> (uint64_t identifier) Synchronous
+    AcquireWCVideoLayerIdentifier(uint64_t identifier) -> (uint64_t newIdentifier) Synchronous
+    UpdateWCVideoLayerTexture(uint64_t identifier, uint64_t sharedHandle, WebCore::IntSize size, uint32_t sequence) AllowedWhenWaitingForSyncReply
     ReleaseWCVideoLayer(uint64_t identifier) AllowedWhenWaitingForSyncReply
 #endif
 #endif

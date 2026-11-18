@@ -49,4 +49,8 @@ GType webkit_video_sink_get_type();
 
 GstElement* webkitVideoSinkNew();
 
+// stage 2, make the sink negotiate d3d11 memory and stop at the sample, the player copies the frame
+// into a shared texture for the gpu process compositor. must be called before the pipeline plays.
+void webKitVideoSinkSetD3D11Memory(WebKitVideoSink*, bool);
+
 #endif // USE(GSTREAMER)

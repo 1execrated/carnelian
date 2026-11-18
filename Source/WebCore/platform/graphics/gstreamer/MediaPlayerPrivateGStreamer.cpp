@@ -55,9 +55,15 @@
 #include "VideoFrameMetadataGStreamer.h"
 
 #if PLATFORM(WIN) && USE(GRAPHICS_LAYER_WC)
-#include "WCPlatformLayer.h"
+#include "WCMediaPlatformLayer.h"
 #include "WCPlatformLayerFactory.h"
 #include <cstdlib>
+#include <d3d11.h>
+#include <dxgi.h>
+#ifndef GST_USE_UNSTABLE_API
+#define GST_USE_UNSTABLE_API 1
+#endif
+#include <gst/d3d11/gstd3d11.h>
 #endif
 #include "VideoSinkGStreamer.h"
 #include "VideoTrackPrivateGStreamer.h"
@@ -144,6 +150,132 @@ GST_DEBUG_CATEGORY(webkit_media_player_debug);
 #define GST_CAT_DEFAULT webkit_media_player_debug
 
 namespace WebCore {
+
+#if PLATFORM(WIN) && USE(GRAPHICS_LAYER_WC)
+static void stage2BridgeLog(const char* format, ...);
+
+// the bridge between the decoder and the compositor process. the decoder pool textures are decoder
+// bind only and not shareable, so each frame is gpu copied into a keyed mutex protected texture that
+// is shared with the gpu process by handle. no cpu pixels.
+struct MediaPlayerPrivateGStreamer::WCVideoFrameBridge {
+    ~WCVideoFrameBridge() { reset(); }
+
+    void reset()
+    {
+        if (keyedMutex) {
+            keyedMutex->Release();
+            keyedMutex = nullptr;
+        }
+        if (sharedTexture) {
+            sharedTexture->Release();
+            sharedTexture = nullptr;
+        }
+        if (context) {
+            context->Release();
+            context = nullptr;
+        }
+        if (device) {
+            device->Release();
+            device = nullptr;
+        }
+        width = height = 0;
+        format = DXGI_FORMAT_UNKNOWN;
+    }
+
+    bool ensure(ID3D11Texture2D* source, const D3D11_TEXTURE2D_DESC& sourceDesc)
+    {
+        ID3D11Device* sourceDevice = nullptr;
+        source->GetDevice(&sourceDevice);
+        if (!sourceDevice)
+            return false;
+
+        if (device == sourceDevice && width == sourceDesc.Width && height == sourceDesc.Height)
+            return sourceDevice->Release(), true;
+
+        reset();
+        device = sourceDevice;
+        device->GetImmediateContext(&context);
+        if (!context) {
+            reset();
+            return false;
+        }
+
+        D3D11_TEXTURE2D_DESC desc = sourceDesc;
+        desc.ArraySize = 1;
+        desc.MipLevels = 1;
+        desc.BindFlags = 0;
+        desc.Usage = D3D11_USAGE_DEFAULT;
+        desc.CPUAccessFlags = 0;
+        // shared and shared keyed mutex are mutually exclusive, only the keyed mutex variant is valid
+        // and it is also the one that gives a GetSharedHandle usable by another process.
+        desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
+        if (FAILED(device->CreateTexture2D(&desc, nullptr, &sharedTexture)) || !sharedTexture) {
+            stage2BridgeLog("bridge texture create failed\n");
+            reset();
+            return false;
+        }
+        IDXGIResource* dxgiResource = nullptr;
+        if (FAILED(sharedTexture->QueryInterface(__uuidof(IDXGIResource), reinterpret_cast<void**>(&dxgiResource))) || !dxgiResource) {
+            reset();
+            return false;
+        }
+        HRESULT hr = dxgiResource->GetSharedHandle(&sharedHandle);
+        dxgiResource->Release();
+        if (FAILED(hr) || !sharedHandle) {
+            stage2BridgeLog("bridge GetSharedHandle failed hr=0x%08lx\n", static_cast<unsigned long>(hr));
+            reset();
+            return false;
+        }
+        if (FAILED(sharedTexture->QueryInterface(__uuidof(IDXGIKeyedMutex), reinterpret_cast<void**>(&keyedMutex))) || !keyedMutex) {
+            reset();
+            return false;
+        }
+        width = sourceDesc.Width;
+        height = sourceDesc.Height;
+        format = sourceDesc.Format;
+        return true;
+    }
+
+    bool push(ID3D11Texture2D* source, uint32_t subresource)
+    {
+        if (!context || !sharedTexture || !keyedMutex)
+            return false;
+        auto start = WTF::MonotonicTime::now();
+        // never block the web process main thread on the compositor, drop this frame if the shared
+        // texture is still being sampled, the next one comes in a few milliseconds.
+        auto acquireStart = WTF::MonotonicTime::now();
+        if (keyedMutex->AcquireSync(0, 0) != S_OK) {
+            auto waited = (WTF::MonotonicTime::now() - acquireStart).milliseconds();
+            if (waited > 5 || !(m_acquireBusyCount++ % 120))
+                stage2BridgeLog("acquire busy count=%u waited=%.1f ms\n", m_acquireBusyCount, waited);
+            return false;
+        }
+        auto copyStart = WTF::MonotonicTime::now();
+        context->CopySubresourceRegion(sharedTexture, 0, 0, 0, 0, source, subresource, nullptr);
+        auto copyDone = WTF::MonotonicTime::now();
+        context->Flush();
+        auto flushDone = WTF::MonotonicTime::now();
+        keyedMutex->ReleaseSync(1);
+        sequence++;
+        auto total = (WTF::MonotonicTime::now() - start).milliseconds();
+        if (!(sequence % 60))
+            stage2BridgeLog("push %u total=%.1f copy=%.1f flush=%.1f\n", sequence, total, (copyDone - copyStart).milliseconds(), (flushDone - copyDone).milliseconds());
+        return true;
+    }
+
+    ID3D11Device* device { nullptr };
+    ID3D11DeviceContext* context { nullptr };
+    ID3D11Texture2D* sharedTexture { nullptr };
+    IDXGIKeyedMutex* keyedMutex { nullptr };
+    HANDLE sharedHandle { nullptr };
+    unsigned m_acquireBusyCount { 0 };
+    uint32_t width { 0 };
+    uint32_t height { 0 };
+    DXGI_FORMAT format { DXGI_FORMAT_UNKNOWN };
+    uint32_t sequence { 0 };
+};
+#endif
+
 
 WTF_MAKE_TZONE_ALLOCATED_IMPL(MediaPlayerPrivateGStreamer);
 
@@ -4195,6 +4327,12 @@ void MediaPlayerPrivateGStreamer::triggerRepaint(GRefPtr<GstSample>&& sample)
 {
     ASSERT(!isMainThread());
 
+#if PLATFORM(WIN) && USE(GRAPHICS_LAYER_WC)
+    GRefPtr<GstSample> stage2Sample;
+    if (m_wcAcceleratedPath)
+        stage2Sample = sample;
+#endif
+
     GstBuffer* buffer = gst_sample_get_buffer(sample.get());
     RELEASE_ASSERT(buffer);
     if (buffer && GST_BUFFER_PTS_IS_VALID(buffer)) {
@@ -4225,6 +4363,14 @@ void MediaPlayerPrivateGStreamer::triggerRepaint(GRefPtr<GstSample>&& sample)
             m_videoInfo = VideoFrameGStreamer::infoFromCaps(GRefPtr(caps));
         m_sample = WTF::move(sample);
     }
+
+#if PLATFORM(WIN) && USE(GRAPHICS_LAYER_WC)
+    if (stage2Sample) {
+        // the copy has to happen on the gstreamer streaming thread, the decoder uses the same d3d11
+        // immediate context on that thread and d3d11 contexts are not safe across threads.
+        pushFrameToWCPlatformLayer(WTF::move(stage2Sample));
+    }
+#endif
 
     if (shouldTriggerResize) {
         GST_DEBUG_OBJECT(pipeline(), "First sample reached the sink, triggering video dimensions update");
@@ -4445,12 +4591,79 @@ static bool wcStage2TexturePathEnabled()
     return enabled;
 }
 
+#if PLATFORM(WIN) && USE(GRAPHICS_LAYER_WC)
+static void stage2BridgeLog(const char* format, ...)
+{
+    va_list args;
+    va_start(args, format);
+    if (FILE* file = fopen("M:/logs/stage2-bridge.txt", "a")) {
+        vfprintf(file, format, args);
+        fclose(file);
+    }
+    va_end(args);
+}
+#endif
+
+// the frame bridge definition lives at the top of the file so the player's unique_ptr member can be
+// destroyed anywhere in this translation unit.
+
+
+void MediaPlayerPrivateGStreamer::pushFrameToWCPlatformLayer(GRefPtr<GstSample>&& sample)
+{
+    if (!m_wcPlatformLayer)
+        return;
+    GstBuffer* buffer = gst_sample_get_buffer(sample.get());
+    GstMemory* memory = buffer ? gst_buffer_peek_memory(buffer, 0) : nullptr;
+    if (!memory || !gst_is_d3d11_memory(memory)) {
+        if (!m_wcBridgeWarned) {
+            m_wcBridgeWarned = true;
+            stage2BridgeLog("first frame is not d3d11 memory, sink negotiated a cpu format\n");
+        }
+        return;
+    }
+    auto* d3dMemory = GST_D3D11_MEMORY_CAST(memory);
+    ID3D11Resource* resource = gst_d3d11_memory_get_resource_handle(d3dMemory);
+    ID3D11Texture2D* source = nullptr;
+    if (resource)
+        resource->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&source));
+    if (!source)
+        return;
+    D3D11_TEXTURE2D_DESC desc { };
+    source->GetDesc(&desc);
+    uint32_t subresource = gst_d3d11_memory_get_subresource_index(d3dMemory);
+    if (!m_wcFrameBridge)
+        m_wcFrameBridge = makeUniqueWithoutFastMallocCheck<WCVideoFrameBridge>();
+    if (m_wcFrameBridge->ensure(source, desc) && m_wcFrameBridge->push(source, subresource)) {
+        if (!m_wcBridgeFrameLogged) {
+            m_wcBridgeFrameLogged = true;
+            stage2BridgeLog("first shared frame %ux%u handle=%llu\n", desc.Width, desc.Height, static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(m_wcFrameBridge->sharedHandle)));
+        }
+        if (!(m_wcBridgePushCount++ % 60))
+            stage2BridgeLog("pushed frame %u handle=%llu size=%ux%u\n", m_wcBridgePushCount, static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(m_wcFrameBridge->sharedHandle)), desc.Width, desc.Height);
+        auto handle = reinterpret_cast<uintptr_t>(m_wcFrameBridge->sharedHandle);
+        auto size = IntSize(desc.Width, desc.Height);
+        auto sequence = m_wcFrameBridge->sequence;
+        // only the ipc send goes to the main thread, the frame belongs to the compositor now
+        RunLoop::mainSingleton().dispatch([weakThis = ThreadSafeWeakPtr { *this }, handle, size, sequence]() mutable {
+            if (RefPtr protectedThis = weakThis.get(); protectedThis && protectedThis->m_wcPlatformLayer)
+                protectedThis->m_wcPlatformLayer->updateVideoFrame(handle, size, sequence);
+        });
+    } else if (!m_wcBridgeWarned) {
+        m_wcBridgeWarned = true;
+        stage2BridgeLog("could not share the decoded frame (ensure or push failed)\n");
+    }
+    source->Release();
+}
+
 PlatformLayer* MediaPlayerPrivateGStreamer::platformLayer()
 {
     if (!wcStage2TexturePathEnabled())
         return nullptr;
-    if (!m_wcPlatformLayer)
-        m_wcPlatformLayer = std::unique_ptr<WCPlatformLayer>(createWCPlatformLayer());
+    if (!m_wcPlatformLayer) {
+        m_wcPlatformLayer = std::unique_ptr<WCMediaPlatformLayer>(createWCMediaPlatformLayer());
+        if (m_wcPlatformLayer)
+            m_wcAcceleratedPath = true;
+    }
     return m_wcPlatformLayer.get();
 }
 
@@ -4659,6 +4872,10 @@ GstElement* MediaPlayerPrivateGStreamer::createVideoSink()
     if (!m_videoSink) {
         m_isUsingFallbackVideoSink = true;
         m_videoSink = webkitVideoSinkNew();
+#if PLATFORM(WIN) && USE(GRAPHICS_LAYER_WC)
+        if (wcStage2TexturePathEnabled())
+            webKitVideoSinkSetD3D11Memory(WEBKIT_VIDEO_SINK(m_videoSink.get()), true);
+#endif
         g_signal_connect_swapped(m_videoSink.get(), "repaint-requested", G_CALLBACK(+[](MediaPlayerPrivateGStreamer* player, GstSample* sample) {
             player->triggerRepaint(GRefPtr<GstSample>(sample));
         }), this);

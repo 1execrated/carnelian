@@ -18,6 +18,7 @@
 
 #if USE(GRAPHICS_LAYER_WC) && USE(GSTREAMER)
 
+#include <WebCore/IntSize.h>
 #include <WebCore/TextureMapperPlatformLayer.h>
 #include <memory>
 #include <wtf/TZoneMalloc.h>
@@ -32,9 +33,9 @@ namespace WebKit {
 // pbuffer surfaces that expose it to the compositor as gl textures, and the gpu copy from a decoded
 // frame into the twin. no cpu pixels, the compositor only ever sees the gl textures.
 //
-// today the frame comes from a small decode pipeline it runs itself, gated by
-// WEBKIT_STAGE2_TEXTURE_TEST, so the compositor path can be measured before any player moves. the
-// real source becomes the gpu process player or a shared handle in the next step.
+// two sources, the synthetic one it decodes itself under WEBKIT_STAGE2_TEXTURE_TEST so the compositor
+// path can be measured before any player moves, and the real one, a shared texture handle from the
+// web process player, handed over by the WCVideoLayerManager.
 class WCVideoLayer final : public WebCore::TextureMapperPlatformLayer {
     WTF_MAKE_TZONE_ALLOCATED(WCVideoLayer);
 public:
@@ -44,18 +45,25 @@ public:
     // TextureMapperPlatformLayer
     void paintToTextureMapper(WebCore::TextureMapper&, const WebCore::FloatRect&, const WebCore::TransformationMatrix&, float) final;
 
+    // the real frame source, a keyed mutex shared texture from the web process player.
+    void setExternalTexture(uint64_t sharedHandle, const WebCore::IntSize&, uint32_t sequence);
+
     bool failed() const { return m_failed; }
     unsigned copyCount() const { return m_copyCount; }
     unsigned bindCount() const { return m_bindCount; }
 
 private:
-    bool ensureInitialized();
+    bool ensureCompositorResources();
+    bool ensureSyntheticSource();
+    bool openExternalTexture();
+    void destroySyntheticSource();
     void releasePlanes();
     bool bindPlanes();
 
     struct Impl;
     std::unique_ptr<Impl> m_impl;
     bool m_initialized { false };
+    bool m_syntheticInitialized { false };
     bool m_failed { false };
     unsigned m_copyCount { 0 };
     unsigned m_bindCount { 0 };

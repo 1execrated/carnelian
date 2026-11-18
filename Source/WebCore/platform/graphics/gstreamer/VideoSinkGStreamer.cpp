@@ -128,6 +128,7 @@ struct _WebKitVideoSinkPrivate {
     VideoRenderRequestScheduler scheduler;
     GstVideoInfo info;
     GRefPtr<GstCaps> currentCaps;
+    bool d3d11Memory { false };
 };
 
 WEBKIT_DEFINE_TYPE_WITH_CODE(WebKitVideoSink, webkit_video_sink, GST_TYPE_VIDEO_SINK, GST_DEBUG_CATEGORY_INIT(webkitVideoSinkDebug, "webkitvideosink", 0, "webkit video sink"))
@@ -258,6 +259,25 @@ static gboolean webkitVideoSinkEvent(GstBaseSink* baseSink, GstEvent* event)
     }
 }
 
+static GstCaps* webkitVideoSinkGetCaps(GstBaseSink* baseSink, GstCaps* filter)
+{
+    WebKitVideoSink* sink = WEBKIT_VIDEO_SINK(baseSink);
+    if (!sink->priv->d3d11Memory)
+        return GST_BASE_SINK_CLASS(webkit_video_sink_parent_class)->get_caps(baseSink, filter);
+
+    GRefPtr<GstCaps> caps = adoptGRef(gst_caps_from_string("video/x-raw(memory:D3D11Memory),format=NV12"));
+    if (filter) {
+        GRefPtr<GstCaps> intersection = adoptGRef(gst_caps_intersect_full(filter, caps.get(), GST_CAPS_INTERSECT_FIRST));
+        return intersection.leakRef();
+    }
+    return caps.leakRef();
+}
+
+void webKitVideoSinkSetD3D11Memory(WebKitVideoSink* sink, bool d3d11)
+{
+    sink->priv->d3d11Memory = d3d11;
+}
+
 static void webkit_video_sink_class_init(WebKitVideoSinkClass* klass)
 {
     GObjectClass* gobjectClass = G_OBJECT_CLASS(klass);
@@ -277,6 +297,7 @@ static void webkit_video_sink_class_init(WebKitVideoSinkClass* klass)
     baseSinkClass->start = webkitVideoSinkStart;
     baseSinkClass->set_caps = webkitVideoSinkSetCaps;
     baseSinkClass->propose_allocation = webkitVideoSinkProposeAllocation;
+    baseSinkClass->get_caps = webkitVideoSinkGetCaps;
     baseSinkClass->event = webkitVideoSinkEvent;
 
     webkitVideoSinkSignals[REPAINT_REQUESTED] = g_signal_new("repaint-requested",

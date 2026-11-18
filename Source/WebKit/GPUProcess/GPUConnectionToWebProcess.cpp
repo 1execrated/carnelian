@@ -546,6 +546,17 @@ void GPUConnectionToWebProcess::createWCVideoLayer(WebCore::FloatSize size, Comp
     completionHandler(identifier.value_or(0));
 }
 
+void GPUConnectionToWebProcess::acquireWCVideoLayerIdentifier(uint64_t identifier, CompletionHandler<void(uint64_t)>&& completionHandler)
+{
+    auto newIdentifier = WCVideoLayerManager::singleton().acquireIdentifier(identifier);
+    completionHandler(newIdentifier.value_or(0));
+}
+
+void GPUConnectionToWebProcess::updateWCVideoLayerTexture(uint64_t identifier, uint64_t sharedHandle, WebCore::IntSize size, uint32_t sequence)
+{
+    WCVideoLayerManager::singleton().updateTexture(identifier, sharedHandle, size, sequence);
+}
+
 void GPUConnectionToWebProcess::releaseWCVideoLayer(uint64_t identifier)
 {
     WCVideoLayerManager::singleton().destroyLayer(identifier);

@@ -157,6 +157,7 @@ WCScene::WCScene(WebCore::ProcessIdentifier webProcessIdentifier, bool usesOffsc
 {
 #if USE(GSTREAMER)
     m_stage2TextureTest = getenv("WEBKIT_STAGE2_TEXTURE_TEST");
+    m_stage2OverlayTest = getenv("WEBKIT_STAGE2_OVERLAY");
     m_frameHistogramTest = getenv("WEBKIT_FRAME_HISTOGRAM");
     m_gpuFinishTest = getenv("WEBKIT_FRAME_HISTOGRAM_GLFINISH");
 #endif
@@ -331,7 +332,7 @@ std::optional<UpdateInfo> WCScene::update(WCUpdateInfo&& update)
     rootLayer->applyAnimationsRecursively(MonotonicTime::now());
 
 #if USE(GSTREAMER)
-    if (m_stage2TextureTest) {
+    if (m_stage2OverlayTest) {
         if (!m_videoOverlayLayer) {
             m_videoOverlayLayer = makeUnique<WebCore::TextureMapperLayer>();
             m_videoOverlayLayer->setAnchorPoint({ });
@@ -373,7 +374,7 @@ std::optional<UpdateInfo> WCScene::update(WCUpdateInfo&& update)
     m_textureMapper->beginPainting(WebCore::TextureMapper::FlipY::No, surface);
     rootLayer->paint(*m_textureMapper);
 #if USE(GSTREAMER)
-    if (m_stage2TextureTest && m_videoOverlayLayer)
+    if (m_stage2OverlayTest && m_videoOverlayLayer)
         m_videoOverlayLayer->paint(*m_textureMapper);
 #endif
     if (showFPS)

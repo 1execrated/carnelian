@@ -25,6 +25,7 @@
 #include <WebCore/TextureMapper.h>
 #include <WebCore/TextureMapperGLHeaders.h>
 #include <d3d11.h>
+#include <dxgi.h>
 #include <gst/app/gstappsink.h>
 #include <gst/d3d11/gstd3d11.h>
 #include <gst/gst.h>
@@ -48,9 +49,18 @@ namespace WebKit {
 
 WTF_MAKE_TZONE_ALLOCATED_IMPL(WCVideoLayer);
 
-// bt709 limited range, matching the 1.164 / 1.7927 / 2.1124 coefficients the spike used. the
-// texture mapper shader does vec4(y, u, v, 1) * matrix, so the rows below are the y, u, v and
-// offset contributions to r, g and b in that order.
+static void externalSourceLog(const char* format, ...)
+{
+    va_list args;
+    va_start(args, format);
+    if (FILE* file = fopen("M:/logs/wc-video-layer.txt", "a")) {
+        vfprintf(file, format, args);
+        fclose(file);
+    }
+    va_end(args);
+}
+
+// bt709 limited range, the texture mapper shader does vec4(y, u, v, 1) * matrix.
 static const std::array<GLfloat, 16> bt709YUVToRGBMatrix {
     1.164383f, 1.164383f, 1.164383f, 0.0f,
     0.0f, -0.213249f, 2.112402f, 0.0f,
@@ -68,18 +78,30 @@ struct WCVideoLayer::Impl {
 
     ID3D11Device* device { nullptr };
     ID3D11DeviceContext* context { nullptr };
-    ID3D11Texture2D* source { nullptr };
     ID3D11Texture2D* twin { nullptr };
-    uint32_t sourceSubresource { 0 };
     uint32_t width { 0 };
     uint32_t height { 0 };
 
+    // synthetic source, decoded here
     GstD3D11Device* gstDevice { nullptr };
     GstElement* pipeline { nullptr };
     GstElement* sink { nullptr };
     Vector<GstSample*> heldSamples;
+    ID3D11Texture2D* source { nullptr };
+    uint32_t sourceSubresource { 0 };
+
+    // real source, a shared texture from the web process player
+    bool externalMode { false };
+    uint64_t pendingHandle { 0 };
+    WebCore::IntSize pendingSize;
+    uint32_t externalSequence { 0 };
+    bool externalPaintWaitLogged { false };
+    unsigned externalPaintCount { 0 };
+    ID3D11Texture2D* externalTexture { nullptr };
+    IDXGIKeyedMutex* externalMutex { nullptr };
 
     PFNEGLCREATEPBUFFERFROMCLIENTBUFFERPROC_LOCAL createPbuffer { nullptr };
+
     Vector<double> copyTimes;
     Vector<double> bindTimes;
     Vector<double> copyGpuTimes;
@@ -100,6 +122,7 @@ WCVideoLayer::~WCVideoLayer()
     auto& impl = *m_impl;
     if (impl.display != EGL_NO_DISPLAY && eglGetCurrentDisplay() == impl.display)
         releasePlanes();
+    destroySyntheticSource();
 
     for (auto* sample : impl.heldSamples)
         gst_sample_unref(sample);
@@ -113,13 +136,17 @@ WCVideoLayer::~WCVideoLayer()
     }
     if (impl.gstDevice)
         gst_object_unref(impl.gstDevice);
+    if (impl.externalMutex)
+        impl.externalMutex->Release();
+    if (impl.externalTexture)
+        impl.externalTexture->Release();
     if (impl.twin)
         impl.twin->Release();
     if (impl.context)
         impl.context->Release();
 }
 
-bool WCVideoLayer::ensureInitialized()
+bool WCVideoLayer::ensureCompositorResources()
 {
     auto& impl = *m_impl;
 
@@ -169,12 +196,18 @@ bool WCVideoLayer::ensureInitialized()
         WTFLogAlways("WCVideoLayer: could not find the compositor egl config");
         return false;
     }
+    return true;
+}
 
-    impl.bindOnce = getenv("WEBKIT_STAGE2_BIND_ONCE");
-    impl.finishInstrumentation = getenv("WEBKIT_STAGE2_LAYER_FINISH");
+bool WCVideoLayer::ensureSyntheticSource()
+{
+    auto& impl = *m_impl;
 
     if (!gst_is_initialized())
         gst_init(nullptr, nullptr);
+
+    impl.bindOnce = getenv("WEBKIT_STAGE2_BIND_ONCE");
+    impl.finishInstrumentation = getenv("WEBKIT_STAGE2_LAYER_FINISH");
 
     impl.gstDevice = gst_d3d11_device_new_wrapped(impl.device);
     if (!impl.gstDevice) {
@@ -251,8 +284,6 @@ bool WCVideoLayer::ensureInitialized()
     GstBuffer* buffer = gst_sample_get_buffer(sample);
     GstMemory* memory = gst_buffer_peek_memory(buffer, 0);
     ID3D11Resource* resource = gst_d3d11_memory_get_resource_handle(GST_D3D11_MEMORY_CAST(memory));
-    if (!resource)
-        return false;
     resource->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&impl.source));
     if (!impl.source) {
         WTFLogAlways("WCVideoLayer: decoded frame has no texture");
@@ -264,14 +295,6 @@ bool WCVideoLayer::ensureInitialized()
     impl.source->GetDesc(&sourceDesc);
     impl.width = sourceDesc.Width;
     impl.height = sourceDesc.Height;
-
-    ID3D11Device* sourceDevice = nullptr;
-    impl.source->GetDevice(&sourceDevice);
-    bool sameDevice = sourceDevice == impl.device;
-    if (sourceDevice)
-        sourceDevice->Release();
-    if (!sameDevice)
-        WTFLogAlways("WCVideoLayer: warning, the decoder texture is not on angle's device, this is a copy path");
 
     D3D11_TEXTURE2D_DESC twinDesc = sourceDesc;
     twinDesc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
@@ -290,9 +313,96 @@ bool WCVideoLayer::ensureInitialized()
     if (!impl.context)
         return false;
 
-    WTFLogAlways("WCVideoLayer: %ux%u nv12, decoder on angle's device %s, twin and %zu held frames ready",
-        impl.width, impl.height, sameDevice ? "yes" : "no", impl.heldSamples.size());
+    WTFLogAlways("WCVideoLayer: synthetic %ux%u nv12 ready, %zu held frames", impl.width, impl.height, impl.heldSamples.size());
     return true;
+}
+
+bool WCVideoLayer::openExternalTexture()
+{
+    auto& impl = *m_impl;
+    if (!impl.pendingHandle || !impl.device || !impl.context)
+        return false;
+
+    HANDLE handle = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(impl.pendingHandle));
+    ID3D11Texture2D* texture = nullptr;
+    HRESULT hr = impl.device->OpenSharedResource(handle, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&texture));
+    if (FAILED(hr) || !texture) {
+        externalSourceLog("OpenSharedResource failed hr=0x%08lx handle=%llu\n", static_cast<unsigned long>(hr), static_cast<unsigned long long>(impl.pendingHandle));
+        return false;
+    }
+    externalSourceLog("OpenSharedResource ok handle=%llu\n", static_cast<unsigned long long>(impl.pendingHandle));
+
+    D3D11_TEXTURE2D_DESC sourceDesc { };
+    texture->GetDesc(&sourceDesc);
+    IDXGIKeyedMutex* mutex = nullptr;
+    texture->QueryInterface(__uuidof(IDXGIKeyedMutex), reinterpret_cast<void**>(&mutex));
+
+    D3D11_TEXTURE2D_DESC twinDesc = sourceDesc;
+    twinDesc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    twinDesc.MiscFlags = 0;
+    twinDesc.Usage = D3D11_USAGE_DEFAULT;
+    twinDesc.CPUAccessFlags = 0;
+    twinDesc.ArraySize = 1;
+    twinDesc.MipLevels = 1;
+    ID3D11Texture2D* twin = nullptr;
+    hr = impl.device->CreateTexture2D(&twinDesc, nullptr, &twin);
+    if (FAILED(hr) || !twin) {
+        WTFLogAlways("WCVideoLayer: could not create the external twin, 0x%08lx", static_cast<unsigned long>(hr));
+        if (mutex)
+            mutex->Release();
+        texture->Release();
+        return false;
+    }
+
+    if (impl.twin)
+        impl.twin->Release();
+    impl.twin = twin;
+    impl.externalTexture = texture;
+    impl.externalMutex = mutex;
+    impl.width = sourceDesc.Width;
+    impl.height = sourceDesc.Height;
+    WTFLogAlways("WCVideoLayer: external %ux%u nv12 shared texture ready, keyed mutex %s", impl.width, impl.height, mutex ? "yes" : "no");
+    return true;
+}
+
+void WCVideoLayer::destroySyntheticSource()
+{
+    auto& impl = *m_impl;
+    for (auto* sample : impl.heldSamples)
+        gst_sample_unref(sample);
+    impl.heldSamples.clear();
+    if (impl.sink) {
+        gst_object_unref(impl.sink);
+        impl.sink = nullptr;
+    }
+    if (impl.pipeline) {
+        gst_element_set_state(impl.pipeline, GST_STATE_NULL);
+        gst_object_unref(impl.pipeline);
+        impl.pipeline = nullptr;
+    }
+    if (impl.gstDevice) {
+        gst_object_unref(impl.gstDevice);
+        impl.gstDevice = nullptr;
+    }
+    if (impl.source) {
+        impl.source->Release();
+        impl.source = nullptr;
+    }
+}
+
+void WCVideoLayer::setExternalTexture(uint64_t sharedHandle, const WebCore::IntSize& size, uint32_t sequence)
+{
+    auto& impl = *m_impl;
+    if (!impl.externalMode) {
+        if (FILE* file = fopen("M:/logs/wc-video-layer.txt", "a")) {
+            fprintf(file, "external source arrives handle=%llu size=%dx%d seq=%u\n", static_cast<unsigned long long>(sharedHandle), size.width(), size.height(), sequence);
+            fclose(file);
+        }
+    }
+    impl.externalMode = true;
+    impl.pendingHandle = sharedHandle;
+    impl.pendingSize = size;
+    impl.externalSequence = sequence;
 }
 
 void WCVideoLayer::releasePlanes()
@@ -349,7 +459,7 @@ void WCVideoLayer::paintToTextureMapper(WebCore::TextureMapper& textureMapper, c
         return;
 
     if (!m_initialized) {
-        if (!ensureInitialized()) {
+        if (!ensureCompositorResources()) {
             m_failed = true;
             return;
         }
@@ -357,29 +467,109 @@ void WCVideoLayer::paintToTextureMapper(WebCore::TextureMapper& textureMapper, c
     }
 
     auto& impl = *m_impl;
-    auto copyStart = MonotonicTime::now();
-    bool bindOnce = impl.bindOnce;
 
-    if (bindOnce && impl.planesBound) {
-        // the twin is already bound as two gl textures, the copy below goes to the same d3d11
-        // resource and both the copy and the draw are queued on angle's device, so ordering holds
-        impl.context->CopySubresourceRegion(impl.twin, 0, 0, 0, 0, impl.source, impl.sourceSubresource, nullptr);
-        impl.context->Flush();
-    } else {
-        releasePlanes();
-        impl.context->CopySubresourceRegion(impl.twin, 0, 0, 0, 0, impl.source, impl.sourceSubresource, nullptr);
-        impl.context->Flush();
+    if (impl.externalMode) {
+        // the shared texture replaced the synthetic source, release the old pipeline with the context
+        if (m_syntheticInitialized) {
+            releasePlanes();
+            destroySyntheticSource();
+            m_syntheticInitialized = false;
+        }
+        if (!impl.pendingHandle) {
+            if (!impl.externalPaintWaitLogged) {
+                impl.externalPaintWaitLogged = true;
+                externalSourceLog("external paint waiting for first handle\n");
+            }
+            return;
+        }
+        if (!impl.externalTexture && !openExternalTexture()) {
+            m_failed = true;
+            return;
+        }
+
+        impl.externalPaintCount++;
+        auto copyStart = MonotonicTime::now();
+        bool handoff = !impl.externalMutex || impl.externalMutex->AcquireSync(1, 0) == S_OK;
+        if (handoff) {
+            auto a = MonotonicTime::now();
+            releasePlanes();
+            auto b = MonotonicTime::now();
+            impl.context->CopySubresourceRegion(impl.twin, 0, 0, 0, 0, impl.externalTexture, 0, nullptr);
+            impl.context->Flush();
+            auto c = MonotonicTime::now();
+            if (impl.externalMutex)
+                impl.externalMutex->ReleaseSync(0);
+            auto d = MonotonicTime::now();
+            if (!bindPlanes()) {
+                m_failed = true;
+                externalSourceLog("external bindPlanes failed after copy\n");
+                return;
+            }
+            auto e = MonotonicTime::now();
+            if (impl.externalPaintCount <= 6)
+                externalSourceLog("paint %u release=%.2f copy=%.2f unlock=%.2f bind=%.2f\n", impl.externalPaintCount,
+                    (b - a).milliseconds(), (c - b).milliseconds(), (d - c).milliseconds(), (e - d).milliseconds());
+            impl.copyTimes.append((MonotonicTime::now() - copyStart).milliseconds());
+            m_copyCount++;
+            m_bindCount++;
+        } else if (!impl.planesBound) {
+            if (!bindPlanes()) {
+                m_failed = true;
+                externalSourceLog("external bindPlanes failed on first frame\n");
+                return;
+            }
+            m_bindCount++;
+        }
+        if (!impl.planesBound) {
+            externalSourceLog("external paint has no planes bound, skipping\n");
+            return;
+        }
+        if (impl.externalPaintCount <= 5 || !(impl.externalPaintCount % 300))
+            externalSourceLog("external paint %u handoff=%d copycount=%u planes=%d\n", impl.externalPaintCount, handoff ? 1 : 0, m_copyCount, impl.planesBound ? 1 : 0);
+        auto copyTime = impl.copyTimes.isEmpty() ? 0.0 : impl.copyTimes.last();
+        if (impl.copyTimes.size() >= 120) {
+            auto copyTimes = impl.copyTimes;
+            impl.copyTimes.clear();
+            std::sort(copyTimes.begin(), copyTimes.end());
+            auto at = [](Vector<double>& values, double p) {
+                return values[std::min(values.size() - 1, static_cast<size_t>(p * values.size()))];
+            };
+            if (FILE* file = fopen("M:/logs/wc-video-layer.txt", "a")) {
+                fprintf(file, "external frames=%u seq=%u copy p50=%.2f p99=%.2f | keyedmutex=%s | reads-to-cpu=0\n",
+                    m_copyCount, impl.externalSequence, at(copyTimes, 0.50), at(copyTimes, 0.99),
+                    impl.externalMutex ? "yes" : "no");
+                fclose(file);
+            }
+        }
+
+        if (impl.finishInstrumentation)
+            glFinish();
+
+        std::array<GLuint, 2> textures { impl.textures[0], impl.textures[1] };
+        textureMapper.drawTextureSemiPlanarYUV(textures, false, bt709YUVToRGBMatrix, { }, targetRect, modelViewMatrix, opacity, WebCore::TextureMapper::TransferFunction::Bt709);
+        return;
     }
+
+    if (!m_syntheticInitialized) {
+        if (!ensureSyntheticSource()) {
+            m_failed = true;
+            return;
+        }
+        m_syntheticInitialized = true;
+    }
+
+    releasePlanes();
+    auto copyStart = MonotonicTime::now();
+    impl.context->CopySubresourceRegion(impl.twin, 0, 0, 0, 0, impl.source, impl.sourceSubresource, nullptr);
+    impl.context->Flush();
     auto copyTime = (MonotonicTime::now() - copyStart).milliseconds();
     m_copyCount++;
 
-    if (!bindOnce || !impl.planesBound) {
-        if (!bindPlanes()) {
-            m_failed = true;
-            m_impl->copyTimes.clear();
-            m_impl->bindTimes.clear();
-            return;
-        }
+    if (!bindPlanes()) {
+        m_failed = true;
+        impl.copyTimes.clear();
+        impl.bindTimes.clear();
+        return;
     }
     m_bindCount++;
     auto bindTime = (MonotonicTime::now() - copyStart).milliseconds() - copyTime;

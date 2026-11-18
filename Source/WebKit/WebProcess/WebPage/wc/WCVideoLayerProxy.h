@@ -18,21 +18,30 @@
 
 #if USE(GRAPHICS_LAYER_WC) && USE(GSTREAMER)
 
-#include <WebCore/WCPlatformLayer.h>
+#include <WebCore/WCMediaPlatformLayer.h>
 
 namespace WebKit {
 
 // the web process half of the stage 2 video layer. it asks the gpu process for a WCVideoLayer and
 // hands its content buffer identifier to the wc scene through the platform layer path, so a real
 // video element's graphics layer samples the compositor side texture instead of a cpu bitmap.
-class WCVideoLayerProxy final : public WebCore::WCPlatformLayer {
+class WCVideoLayerProxy final : public WebCore::WCMediaPlatformLayer {
     WTF_MAKE_TZONE_ALLOCATED_INLINE(WCVideoLayerProxy);
 public:
     WCVideoLayerProxy();
     ~WCVideoLayerProxy() final;
 
+    // WebCore::WCMediaPlatformLayer
+    void updateVideoFrame(uint64_t sharedHandle, const WebCore::IntSize&, uint32_t sequence) final;
+
+    // WebCore::WCPlatformLayer
+    // the scene consumes an identifier when it binds the layer, so every time the layer update carries
+    // a platform layer change ask the gpu process for a fresh one.
+    Vector<uint64_t> takeContentBufferIdentifiers() final;
+
 private:
     uint64_t m_identifier { 0 };
+    uint64_t m_lastIdentifier { 0 };
 };
 
 } // namespace WebKit

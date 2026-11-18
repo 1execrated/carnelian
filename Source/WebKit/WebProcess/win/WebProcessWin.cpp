@@ -44,7 +44,7 @@ void WebProcess::platformInitializeProcess(const AuxiliaryProcessInitializationP
 #if USE(GRAPHICS_LAYER_WC) && USE(GSTREAMER)
     // the media player lives in webcore but the accelerated video layer needs webkit's gpu process
     // connection, so the player creates its platform layer through this factory.
-    WebCore::setWCPlatformLayerFactory([]() -> WebCore::WCPlatformLayer* {
+    WebCore::setWCMediaPlatformLayerFactory([]() -> WebCore::WCMediaPlatformLayer* {
         return new WCVideoLayerProxy();
     });
 #endif

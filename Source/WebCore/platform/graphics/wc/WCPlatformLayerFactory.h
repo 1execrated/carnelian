@@ -22,15 +22,15 @@
 
 namespace WebCore {
 
-class WCPlatformLayer;
+class WCMediaPlatformLayer;
 
 // the accelerated media layer lives in webkit, where the gpu process connection is, while the media
 // player lives in webcore. the web process installs this factory once at startup, and the player asks
 // for a platform layer only when the stage 2 texture path is enabled.
-using WCPlatformLayerFactory = WCPlatformLayer* (*)();
+using WCMediaPlatformLayerFactory = WCMediaPlatformLayer* (*)();
 
-WEBCORE_EXPORT void setWCPlatformLayerFactory(WCPlatformLayerFactory);
-WEBCORE_EXPORT WCPlatformLayer* createWCPlatformLayer();
+WEBCORE_EXPORT void setWCMediaPlatformLayerFactory(WCMediaPlatformLayerFactory);
+WEBCORE_EXPORT WCMediaPlatformLayer* createWCMediaPlatformLayer();
 
 } // namespace WebCore
 

@@ -3084,6 +3084,11 @@ void MediaPlayerPrivateGStreamer::configureDownloadBuffer(GstElement* element)
     GUniqueOutPtr<char> oldDownloadTemplate;
     g_object_get(element, "temp-template", &oldDownloadTemplate.outPtr(), nullptr);
 
+#if PLATFORM(WIN)
+    // /var/tmp does not exist on windows, use the real temp dir so gstreamer's downloadbuffer can
+    // create its sparse cache file, without it any seek or loop of a webm or mkv fails to load.
+    auto newDownloadTemplate = GMallocString::unsafeAdoptFromUTF8(g_strdup_printf("%s\\WebKit-Media-XXXXXX", g_get_tmp_dir()));
+#else
 #if PLATFORM(WPE)
     auto mediaDiskCachePath = GMallocString::unsafeAdoptFromUTF8(g_strdup(std::getenv("WPE_SHELL_MEDIA_DISK_CACHE_PATH")));
     if (mediaDiskCachePath.isEmpty())
@@ -3093,6 +3098,7 @@ void MediaPlayerPrivateGStreamer::configureDownloadBuffer(GstElement* element)
 #endif
 
     auto newDownloadTemplate = gBuildFilename(G_DIR_SEPARATOR_S, mediaDiskCachePath, "WebKit-Media-XXXXXX");
+#endif
     g_object_set(element, "temp-template", newDownloadTemplate.utf8(), nullptr);
     GST_DEBUG_OBJECT(pipeline(), "Reconfigured file download template from '%s' to '%s'", oldDownloadTemplate.get(), newDownloadTemplate.utf8());
 

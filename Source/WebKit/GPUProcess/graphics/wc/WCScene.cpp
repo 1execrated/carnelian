@@ -61,17 +61,20 @@ namespace {
 struct FrameHistogram {
     WTF::Vector<double> samples;
     WTF::Vector<double> paintSamples;
+    WTF::Vector<double> gpuSamples;
     WTF::Vector<double> swapSamples;
 
-    void add(double milliseconds, double paintMilliseconds, double swapMilliseconds)
+    void add(double milliseconds, double paintMilliseconds, double gpuMilliseconds, double swapMilliseconds)
     {
         samples.append(milliseconds);
         paintSamples.append(paintMilliseconds);
+        gpuSamples.append(gpuMilliseconds);
         swapSamples.append(swapMilliseconds);
         if (samples.size() < 60)
             return;
         std::sort(samples.begin(), samples.end());
         std::sort(paintSamples.begin(), paintSamples.end());
+        std::sort(gpuSamples.begin(), gpuSamples.end());
         std::sort(swapSamples.begin(), swapSamples.end());
         auto at = [&](WTF::Vector<double>& values, double percentile) {
             size_t index = std::min(values.size() - 1, static_cast<size_t>(percentile * values.size()));
@@ -83,13 +86,16 @@ struct FrameHistogram {
                 overBudget++;
         }
         if (FILE* file = fopen("M:/logs/frames.txt", "a")) {
-            fprintf(file, "n=%zu total p50=%.2f p90=%.2f | paint p50=%.2f | swap p50=%.2f p90=%.2f max=%.2f | over10ms=%zu\n",
+            fprintf(file, "n=%zu total p50=%.2f p90=%.2f | paint p50=%.2f p99=%.2f | gpu p50=%.2f p99=%.2f | swap p50=%.2f p90=%.2f max=%.2f | over10ms=%zu\n",
                 samples.size(), at(samples, 0.50), at(samples, 0.90),
-                at(paintSamples, 0.50), at(swapSamples, 0.50), at(swapSamples, 0.90), swapSamples.last(), overBudget);
+                at(paintSamples, 0.50), at(paintSamples, 0.99),
+                at(gpuSamples, 0.50), at(gpuSamples, 0.99),
+                at(swapSamples, 0.50), at(swapSamples, 0.90), swapSamples.last(), overBudget);
             fclose(file);
         }
         samples.clear();
         paintSamples.clear();
+        gpuSamples.clear();
         swapSamples.clear();
     }
 };
@@ -149,6 +155,7 @@ WCScene::WCScene(WebCore::ProcessIdentifier webProcessIdentifier, bool usesOffsc
 #if USE(GSTREAMER)
     m_stage2TextureTest = getenv("WEBKIT_STAGE2_TEXTURE_TEST");
     m_frameHistogramTest = getenv("WEBKIT_FRAME_HISTOGRAM");
+    m_gpuFinishTest = getenv("WEBKIT_FRAME_HISTOGRAM_GLFINISH");
 #endif
 }
 
@@ -356,6 +363,7 @@ std::optional<UpdateInfo> WCScene::update(WCUpdateInfo&& update)
 
 #if USE(GSTREAMER)
     double paintMilliseconds = 0;
+    double gpuMilliseconds = 0;
     double swapMilliseconds = 0;
     auto paintStart = MonotonicTime::now();
 #endif
@@ -374,6 +382,13 @@ std::optional<UpdateInfo> WCScene::update(WCUpdateInfo&& update)
     m_textureMapper->endPainting();
 #if USE(GSTREAMER)
     paintMilliseconds = (MonotonicTime::now() - paintStart).milliseconds();
+    if (m_gpuFinishTest) {
+        // a present that waits on the desktop compositor is not the compositor's own cost, this
+        // measures how long the driver actually needs for the frame, the number the gate wants.
+        auto gpuStart = MonotonicTime::now();
+        glFinish();
+        gpuMilliseconds = (MonotonicTime::now() - gpuStart).milliseconds();
+    }
 #endif
 
     std::optional<UpdateInfo> result;
@@ -401,7 +416,7 @@ std::optional<UpdateInfo> WCScene::update(WCUpdateInfo&& update)
     }
 #if USE(GSTREAMER)
     if (m_stage2TextureTest || m_frameHistogramTest)
-        frameHistogram().add((MonotonicTime::now() - frameStart).milliseconds(), paintMilliseconds, swapMilliseconds);
+        frameHistogram().add((MonotonicTime::now() - frameStart).milliseconds(), paintMilliseconds, gpuMilliseconds, swapMilliseconds);
 #endif
     return result;
 }

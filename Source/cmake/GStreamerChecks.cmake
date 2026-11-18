@@ -16,6 +16,12 @@ if (USE_GSTREAMER)
               list(APPEND GSTREAMER_COMPONENTS audio fft)
           endif ()
 
+          if (WIN32 AND ENABLE_VIDEO)
+              # the d3d11 plugin library carries gst_d3d11_device_new_wrapped and the direct3d
+              # memory allocator, stage 2 shares angle's d3d11 device with it.
+              list(APPEND GSTREAMER_COMPONENTS d3d11)
+          endif ()
+
           find_package(GStreamer 1.20.0 REQUIRED COMPONENTS ${GSTREAMER_COMPONENTS})
 
           if (ENABLE_WEB_AUDIO)

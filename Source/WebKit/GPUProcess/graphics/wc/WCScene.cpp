@@ -42,7 +42,66 @@
 #include <WebCore/TextureMapperLayer.h>
 #include <WebCore/TextureMapperPlatformLayer.h>
 #include <WebCore/TextureMapperSparseBackingStore.h>
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <wtf/MonotonicTime.h>
+#include <wtf/Vector.h>
 #include <wtf/TZoneMallocInlines.h>
+
+#if USE(GSTREAMER)
+#include "WCVideoLayer.h"
+#endif
+
+namespace {
+
+#if USE(GSTREAMER)
+// stage 2 frame histogram, only active when WEBKIT_STAGE2_TEXTURE_TEST is set, writes the same shape
+// as plan/spike/frame-histogram.patch so the numbers are comparable with the spike run.
+struct FrameHistogram {
+    WTF::Vector<double> samples;
+    WTF::Vector<double> paintSamples;
+    WTF::Vector<double> swapSamples;
+
+    void add(double milliseconds, double paintMilliseconds, double swapMilliseconds)
+    {
+        samples.append(milliseconds);
+        paintSamples.append(paintMilliseconds);
+        swapSamples.append(swapMilliseconds);
+        if (samples.size() < 60)
+            return;
+        std::sort(samples.begin(), samples.end());
+        std::sort(paintSamples.begin(), paintSamples.end());
+        std::sort(swapSamples.begin(), swapSamples.end());
+        auto at = [&](WTF::Vector<double>& values, double percentile) {
+            size_t index = std::min(values.size() - 1, static_cast<size_t>(percentile * values.size()));
+            return values[index];
+        };
+        size_t overBudget = 0;
+        for (double sample : samples) {
+            if (sample > 10.0)
+                overBudget++;
+        }
+        if (FILE* file = fopen("M:/logs/frames.txt", "a")) {
+            fprintf(file, "n=%zu total p50=%.2f p90=%.2f | paint p50=%.2f | swap p50=%.2f p90=%.2f max=%.2f | over10ms=%zu\n",
+                samples.size(), at(samples, 0.50), at(samples, 0.90),
+                at(paintSamples, 0.50), at(swapSamples, 0.50), at(swapSamples, 0.90), swapSamples.last(), overBudget);
+            fclose(file);
+        }
+        samples.clear();
+        paintSamples.clear();
+        swapSamples.clear();
+    }
+};
+
+FrameHistogram& frameHistogram()
+{
+    static FrameHistogram histogram;
+    return histogram;
+}
+#endif
+
+} // anonymous namespace
 
 namespace WebKit {
 
@@ -87,6 +146,10 @@ WCScene::WCScene(WebCore::ProcessIdentifier webProcessIdentifier, bool usesOffsc
     : m_webProcessIdentifier(webProcessIdentifier)
     , m_usesOffscreenRendering(usesOffscreenRendering)
 {
+#if USE(GSTREAMER)
+    m_stage2TextureTest = getenv("WEBKIT_STAGE2_TEXTURE_TEST");
+    m_frameHistogramTest = getenv("WEBKIT_FRAME_HISTOGRAM");
+#endif
 }
 
 WCScene::~WCScene()
@@ -100,6 +163,9 @@ std::optional<UpdateInfo> WCScene::update(WCUpdateInfo&& update)
 {
     if (!m_context->makeContextCurrent())
         return std::nullopt;
+#if USE(GSTREAMER)
+    auto frameStart = MonotonicTime::now();
+#endif
     m_textureMapper->releaseUnusedTexturesNow();
 
     for (auto id : update.addedLayers) {
@@ -254,6 +320,23 @@ std::optional<UpdateInfo> WCScene::update(WCUpdateInfo&& update)
     auto rootLayer = &m_layers.get(*update.rootLayer)->texmapLayer;
     rootLayer->applyAnimationsRecursively(MonotonicTime::now());
 
+#if USE(GSTREAMER)
+    if (m_stage2TextureTest) {
+        if (!m_videoOverlayLayer) {
+            m_videoOverlayLayer = makeUnique<WebCore::TextureMapperLayer>();
+            m_videoOverlayLayer->setAnchorPoint({ });
+            m_videoOverlayLayer->setContentsVisible(true);
+            m_videoOverlayLayer->setMasksToBounds(true);
+        }
+        if (!m_videoLayer) {
+            m_videoLayer = makeUnique<WCVideoLayer>();
+            m_videoOverlayLayer->setContentsLayer(m_videoLayer.get());
+        }
+        m_videoOverlayLayer->setSize(update.viewport);
+        m_videoOverlayLayer->setPosition({ });
+    }
+#endif
+
     WebCore::BitmapTexture* surface = nullptr;
     RefPtr<WebCore::BitmapTexture> texture;
     bool showFPS = true;
@@ -271,8 +354,17 @@ std::optional<UpdateInfo> WCScene::update(WCUpdateInfo&& update)
     } else
         glViewport(0, 0, update.viewport.width(), update.viewport.height());
 
+#if USE(GSTREAMER)
+    double paintMilliseconds = 0;
+    double swapMilliseconds = 0;
+    auto paintStart = MonotonicTime::now();
+#endif
     m_textureMapper->beginPainting(WebCore::TextureMapper::FlipY::No, surface);
     rootLayer->paint(*m_textureMapper);
+#if USE(GSTREAMER)
+    if (m_stage2TextureTest && m_videoOverlayLayer)
+        m_videoOverlayLayer->paint(*m_textureMapper);
+#endif
     if (showFPS)
         m_fpsCounter.updateFPSAndDisplay(*m_textureMapper);
     if (readPixel) {
@@ -280,6 +372,9 @@ std::optional<UpdateInfo> WCScene::update(WCUpdateInfo&& update)
         glReadPixels(0, 0, update.viewport.width(), update.viewport.height(), GL_BGRA, GL_UNSIGNED_BYTE, bitmap->mutableSpan().data());
     }
     m_textureMapper->endPainting();
+#if USE(GSTREAMER)
+    paintMilliseconds = (MonotonicTime::now() - paintStart).milliseconds();
+#endif
 
     std::optional<UpdateInfo> result;
     if (update.remoteContextHostedIdentifier)
@@ -295,8 +390,19 @@ std::optional<UpdateInfo> WCScene::update(WCUpdateInfo&& update)
             result->updateRects.append(viewport);
             result->bitmapHandle = WTF::move(*handle);
         }
-    } else
+    } else {
+#if USE(GSTREAMER)
+        auto swapStart = MonotonicTime::now();
+#endif
         m_context->swapBuffers();
+#if USE(GSTREAMER)
+        swapMilliseconds = (MonotonicTime::now() - swapStart).milliseconds();
+#endif
+    }
+#if USE(GSTREAMER)
+    if (m_stage2TextureTest || m_frameHistogramTest)
+        frameHistogram().add((MonotonicTime::now() - frameStart).milliseconds(), paintMilliseconds, swapMilliseconds);
+#endif
     return result;
 }
 

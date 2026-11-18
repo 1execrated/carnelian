@@ -31,8 +31,10 @@
 #include <WebCore/GraphicsLayer.h>
 #include <WebCore/ProcessIdentifier.h>
 #include <WebCore/TextureMapperFPSCounter.h>
+#include <atomic>
 #include <wtf/Forward.h>
 #include <memory>
+#include <wtf/Threading.h>
 #include <wtf/HashMap.h>
 #include <wtf/TZoneMalloc.h>
 
@@ -64,6 +66,11 @@ public:
     // update, the scene caches the last frame state and paints again.
     void scheduleRepaint();
 
+    // stage 3, one present tick, frame arrivals only set a flag and the tick presents the newest frame at the
+    // display rate, so several frames that arrive inside one composition cost one paint.
+    void startPresentTick();
+    bool presentTickEnabled() const { return m_presentTickTest; }
+
 private:
     struct Layer;
     using LayerMap = HashMap<WebCore::PlatformLayerIdentifier, std::unique_ptr<Layer>>;
@@ -77,6 +84,13 @@ private:
     LayerMap m_layers;
     bool m_usesOffscreenRendering;
     bool m_repaintScheduled { false };
+    // stage 3 present tick state, only used when WEBKIT_STAGE3_PRESENT_TICK is set
+    bool m_presentTickTest { false };
+    std::atomic<bool> m_presentTickRunning { false };
+    std::atomic<bool> m_presentPending { false };
+    std::atomic<bool> m_presentPaintInFlight { false };
+    void* m_presentTickEvent { nullptr };
+    RefPtr<WTF::Thread> m_presentTickThread;
     bool m_hasFrameState { false };
     WebCore::IntSize m_lastViewport;
     bool m_lastOffscreenFrame { false };

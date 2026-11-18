@@ -257,3 +257,9 @@ endif ()
 if (USE_SKIA)
     list(APPEND WebCore_PRIVATE_LIBRARIES ${SHARPYUV_LIBS})
 endif ()
+
+if (ENABLE_WEB_AUDIO)
+    list(APPEND WebCore_SOURCES
+        platform/audio/win/AudioBusWin.cpp
+    )
+endif ()

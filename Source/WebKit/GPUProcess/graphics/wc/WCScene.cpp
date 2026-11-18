@@ -46,6 +46,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <wtf/MonotonicTime.h>
+#include "RemoteWCLayerTreeHost.h"
 #include <wtf/RunLoop.h>
 #include <wtf/Vector.h>
 #include <wtf/TZoneMallocInlines.h>
@@ -184,7 +185,9 @@ void WCScene::scheduleRepaint()
     if (m_repaintScheduled || !m_hasFrameState)
         return;
     m_repaintScheduled = true;
-    RunLoop::mainSingleton().dispatch([this] {
+    // the scene and its gl context live on the streaming work queue, not the main thread, a repaint
+    // from any other thread fails eglMakeCurrent with EGL_BAD_ACCESS.
+    remoteGraphicsStreamWorkQueue().dispatch([this] {
         m_repaintScheduled = false;
         repaintLastFrame();
     });
@@ -194,19 +197,13 @@ void WCScene::repaintLastFrame()
 {
     static unsigned s_repaintCount = 0;
     ++s_repaintCount;
-    if (m_frameHistogramTest && !(s_repaintCount % 60)) {
-        if (FILE* file = fopen("M:/logs/scene-repaints.txt", "a")) {
-            fprintf(file, "gpu repaint %u\n", s_repaintCount);
-            fclose(file);
-        }
-    }
-    // only the plain on screen path is repainted here, the offscreen and remote context paths need the
-    // web process to drive them, video frames never use those.
     if (!m_hasFrameState || m_lastOffscreenFrame)
         return;
+    auto frameStart = MonotonicTime::now();
     if (!m_context->makeContextCurrent())
         return;
     glViewport(0, 0, m_lastViewport.width(), m_lastViewport.height());
+    auto paintStart = MonotonicTime::now();
     m_textureMapper->beginPainting(WebCore::TextureMapper::FlipY::No, nullptr);
     if (!m_rootLayerID)
         return;
@@ -214,7 +211,33 @@ void WCScene::repaintLastFrame()
     if (root)
         root->texmapLayer.paint(*m_textureMapper);
     m_textureMapper->endPainting();
+    auto paintTime = (MonotonicTime::now() - paintStart).milliseconds();
+    auto swapStart = MonotonicTime::now();
     m_context->swapBuffers();
+    auto swapTime = (MonotonicTime::now() - swapStart).milliseconds();
+    if (m_frameHistogramTest) {
+        static Vector<double> samples, paints, swaps;
+        samples.append((MonotonicTime::now() - frameStart).milliseconds());
+        paints.append(paintTime);
+        swaps.append(swapTime);
+        if (samples.size() >= 60) {
+            std::sort(samples.begin(), samples.end());
+            std::sort(paints.begin(), paints.end());
+            std::sort(swaps.begin(), swaps.end());
+            auto at = [](Vector<double>& values, double p) {
+                return values[std::min(values.size() - 1, static_cast<size_t>(p * values.size()))];
+            };
+            if (FILE* file = fopen("M:/logs/scene-repaints.txt", "a")) {
+                fprintf(file, "n=%u repaint total p50=%.2f p90=%.2f | paint p50=%.2f | swap p50=%.2f p90=%.2f max=%.2f\n",
+                    static_cast<unsigned>(s_repaintCount), at(samples, 0.50), at(samples, 0.90),
+                    at(paints, 0.50), at(swaps, 0.50), at(swaps, 0.90), swaps.last());
+                fclose(file);
+            }
+            samples.clear();
+            paints.clear();
+            swaps.clear();
+        }
+    }
 }
 
 std::optional<UpdateInfo> WCScene::update(WCUpdateInfo&& update)

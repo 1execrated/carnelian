@@ -355,7 +355,10 @@ void SourceBufferPrivateGStreamer::unregisterTrack(TrackID trackId)
 
 size_t SourceBufferPrivateGStreamer::platformMaximumBufferSize() const
 {
-#if PLATFORM(WPE)
+    // the default webkit budget is 304 mb per source buffer, enough for five minutes of 1080p, and
+    // that alone can exceed the 1 gb ceiling on a live stream. wpe has an env override, windows
+    // now shares it plus a smaller default.
+#if PLATFORM(WPE) || PLATFORM(WIN)
     static size_t maxBufferSizeVideo = 0;
     static size_t maxBufferSizeAudio = 0;
     static size_t maxBufferSizeText = 0;
@@ -397,6 +400,17 @@ size_t SourceBufferPrivateGStreamer::platformMaximumBufferSize() const
                     maxBufferSizeText = size * units;
             }
         }
+
+#if PLATFORM(WIN)
+        // 64 mb of video is about a minute of 1080p and well under a minute of live latency budget,
+        // audio and text are small. overridable with MSE_MAX_BUFFER_SIZE like wpe.
+        if (!maxBufferSizeVideo)
+            maxBufferSizeVideo = 64 * 1024 * 1024;
+        if (!maxBufferSizeAudio)
+            maxBufferSizeAudio = 8 * 1024 * 1024;
+        if (!maxBufferSizeText)
+            maxBufferSizeText = 2 * 1024 * 1024;
+#endif
     });
 
     // If either audio or video track type size isn't specified, we consider that it has no limit

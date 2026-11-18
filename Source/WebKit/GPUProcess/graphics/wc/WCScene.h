@@ -32,6 +32,7 @@
 #include <WebCore/ProcessIdentifier.h>
 #include <WebCore/TextureMapperFPSCounter.h>
 #include <wtf/Forward.h>
+#include <memory>
 #include <wtf/HashMap.h>
 #include <wtf/TZoneMalloc.h>
 
@@ -43,6 +44,10 @@ class TextureMapperTiledBackingStore;
 }
 
 namespace WebKit {
+
+#if USE(GSTREAMER)
+class WCVideoLayer;
+#endif
 
 class WCSceneContext;
 struct WCUpdateInfo;
@@ -65,6 +70,13 @@ private:
     WebCore::TextureMapperFPSCounter m_fpsCounter;
     LayerMap m_layers;
     bool m_usesOffscreenRendering;
+#if USE(GSTREAMER)
+    // stage 2 compositor half, only created when WEBKIT_STAGE2_TEXTURE_TEST is set
+    std::unique_ptr<WCVideoLayer> m_videoLayer;
+    std::unique_ptr<WebCore::TextureMapperLayer> m_videoOverlayLayer;
+    bool m_stage2TextureTest { false };
+    bool m_frameHistogramTest { false };
+#endif
 };
 
 } // namespace WebKit

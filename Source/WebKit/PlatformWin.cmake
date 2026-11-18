@@ -79,6 +79,7 @@ list(APPEND WebKit_SOURCES
 
 if (USE_GSTREAMER)
     list(APPEND WebKit_SOURCES
+        GPUProcess/graphics/wc/WCVideoLayer.cpp
         GPUProcess/media/gstreamer/RemoteMediaPlayerProxyGStreamer.cpp
         WebProcess/GPU/media/gstreamer/VideoLayerRemoteGStreamer.cpp
     )
@@ -93,6 +94,7 @@ if (USE_GSTREAMER)
         ${GSTREAMER_INCLUDE_DIRS}
         ${GSTREAMER_BASE_INCLUDE_DIRS}
         ${GSTREAMER_APP_INCLUDE_DIRS}
+        ${GSTREAMER_D3D11_INCLUDE_DIRS}
         ${GSTREAMER_PBUTILS_INCLUDE_DIRS}
     )
 
@@ -101,6 +103,10 @@ if (USE_GSTREAMER)
         ${GSTREAMER_ALLOCATORS_LIBRARIES}
         ${GSTREAMER_APP_LIBRARIES}
         ${GSTREAMER_BASE_LIBRARIES}
+        ${GSTREAMER_D3D11_LIBRARIES}
+        d3d11
+        dxgi
+        dxguid
         ${GSTREAMER_LIBRARIES}
         ${GSTREAMER_PBUTILS_LIBRARIES}
     )

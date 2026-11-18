@@ -2948,6 +2948,8 @@ void MediaPlayerPrivateGStreamer::determineContainerTypeFromCaps(const GstCaps* 
         m_containerType = ContainerType::Ogg;
     else if (endsWith(name.span(), "/webm"_s))
         m_containerType = ContainerType::WebM;
+    else if (endsWith(name.span(), "/x-matroska"_s))
+        m_containerType = ContainerType::Matroska;
 }
 
 void MediaPlayerPrivateGStreamer::configureUriDecodebin2(GstElement* element)
@@ -4338,6 +4340,13 @@ bool MediaPlayerPrivateGStreamer::isSeamlessSeekingEnabled() const
     // The GStreamer oggdemux element doesn't handle segment seeks.
     if (m_containerType == ContainerType::Ogg) {
         GST_DEBUG_OBJECT(m_pipeline.get(), "Seamless seeking not supported for media muxed in Ogg container");
+        return false;
+    }
+
+    // matroskademux accepts segment seeks but they never complete on windows, the element freezes
+    // at the end while the pipeline keeps decoding. fall back to flush seeks so looping restarts.
+    if (m_containerType == ContainerType::WebM || m_containerType == ContainerType::Matroska) {
+        GST_DEBUG_OBJECT(m_pipeline.get(), "Seamless seeking not supported for media muxed in Matroska container");
         return false;
     }
 

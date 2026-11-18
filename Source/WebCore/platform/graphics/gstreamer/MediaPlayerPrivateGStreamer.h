@@ -759,6 +759,7 @@ private:
     enum ContainerType {
         Ogg,
         WebM,
+        Matroska,
         Other
     };
     ContainerType m_containerType { ContainerType::Other };

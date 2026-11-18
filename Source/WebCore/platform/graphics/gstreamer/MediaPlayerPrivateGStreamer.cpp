@@ -154,6 +154,7 @@ namespace WebCore {
 #if PLATFORM(WIN) && USE(GRAPHICS_LAYER_WC)
 static void stage2BridgeLog(const char* format, ...);
 static void mpStage2Log(const char* format, ...);
+static bool wcStage2TexturePathEnabled();
 
 // the bridge between the decoder and the compositor process. the decoder pool textures are decoder
 // bind only and not shareable, so each frame is gpu copied into a keyed mutex protected texture that
@@ -3979,6 +3980,10 @@ void MediaPlayerPrivateGStreamer::configureAudioDecoder(GstElement* decoder)
 
 void MediaPlayerPrivateGStreamer::configureVideoDecoder(GstElement* decoder)
 {
+    if (wcStage2TexturePathEnabled()) {
+        auto name = GMallocString::unsafeAdoptFromUTF8(gst_element_get_name(decoder));
+        stage2BridgeLog("decoder for stage2: %s\n", name.span().data());
+    }
     auto name = GMallocString::unsafeAdoptFromUTF8(gst_element_get_name(decoder));
     if (startsWith(name.span(), "v4l2"_s))
         m_videoDecoderPlatform = GstVideoDecoderPlatform::Video4Linux;
@@ -4895,7 +4900,7 @@ GstElement* MediaPlayerPrivateGStreamer::createVideoSink()
         m_isUsingFallbackVideoSink = true;
         m_videoSink = webkitVideoSinkNew();
 #if PLATFORM(WIN) && USE(GRAPHICS_LAYER_WC)
-        if (wcStage2TexturePathEnabled())
+        if (wcStage2TexturePathEnabled() && !getenv("WEBKIT_STAGE2_FORCE_BGRA"))
             webKitVideoSinkSetD3D11Memory(WEBKIT_VIDEO_SINK(m_videoSink.get()), true);
 #endif
         g_signal_connect_swapped(m_videoSink.get(), "repaint-requested", G_CALLBACK(+[](MediaPlayerPrivateGStreamer* player, GstSample* sample) {

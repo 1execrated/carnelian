@@ -24,6 +24,9 @@
  */
 
 #include "config.h"
+
+#include <EGL/egl.h>
+#include <cstdlib>
 #include "WCSceneContext.h"
 
 #if USE(GRAPHICS_LAYER_WC)
@@ -58,6 +61,16 @@ std::unique_ptr<WebCore::TextureMapper> WCSceneContext::createTextureMapper()
 
 void WCSceneContext::swapBuffers()
 {
+#if PLATFORM(WIN)
+    // measurement knob, the desktop present path blocks eglSwapBuffers when nothing else drives
+    // frames, a vsync of 0 makes it return immediately so static pages can be measured.
+    static bool swapIntervalSet = false;
+    if (!swapIntervalSet && getenv("WEBKIT_EGL_SWAP_INTERVAL_0")) {
+        swapIntervalSet = true;
+        if (auto display = eglGetCurrentDisplay(); display != EGL_NO_DISPLAY)
+            eglSwapInterval(display, 0);
+    }
+#endif
     m_glContext->swapBuffers();
 }
 

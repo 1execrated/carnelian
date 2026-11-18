@@ -76,6 +76,7 @@ private:
     std::unique_ptr<WebCore::TextureMapperLayer> m_videoOverlayLayer;
     bool m_stage2TextureTest { false };
     bool m_frameHistogramTest { false };
+    bool m_gpuFinishTest { false };
 #endif
 };
 

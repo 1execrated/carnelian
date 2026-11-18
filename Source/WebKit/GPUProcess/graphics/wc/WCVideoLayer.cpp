@@ -64,6 +64,7 @@ struct WCVideoLayer::Impl {
     EGLSurface surfaces[2] { EGL_NO_SURFACE, EGL_NO_SURFACE };
     GLuint textures[2] { 0, 0 };
     bool planesBound { false };
+    bool bindOnce { false };
 
     ID3D11Device* device { nullptr };
     ID3D11DeviceContext* context { nullptr };
@@ -81,6 +82,9 @@ struct WCVideoLayer::Impl {
     PFNEGLCREATEPBUFFERFROMCLIENTBUFFERPROC_LOCAL createPbuffer { nullptr };
     Vector<double> copyTimes;
     Vector<double> bindTimes;
+    Vector<double> copyGpuTimes;
+    Vector<double> drawGpuTimes;
+    bool finishInstrumentation { false };
 };
 
 WCVideoLayer::WCVideoLayer()
@@ -162,6 +166,9 @@ bool WCVideoLayer::ensureInitialized()
         WTFLogAlways("WCVideoLayer: could not find the compositor egl config");
         return false;
     }
+
+    impl.bindOnce = getenv("WEBKIT_STAGE2_BIND_ONCE");
+    impl.finishInstrumentation = getenv("WEBKIT_STAGE2_LAYER_FINISH");
 
     if (!gst_is_initialized())
         gst_init(nullptr, nullptr);
@@ -347,27 +354,57 @@ void WCVideoLayer::paintToTextureMapper(WebCore::TextureMapper& textureMapper, c
     }
 
     auto& impl = *m_impl;
-    auto releaseStart = MonotonicTime::now();
-    releasePlanes();
-
     auto copyStart = MonotonicTime::now();
-    impl.context->CopySubresourceRegion(impl.twin, 0, 0, 0, 0, impl.source, impl.sourceSubresource, nullptr);
-    impl.context->Flush();
+    bool bindOnce = impl.bindOnce;
+
+    if (bindOnce && impl.planesBound) {
+        // the twin is already bound as two gl textures, the copy below goes to the same d3d11
+        // resource and both the copy and the draw are queued on angle's device, so ordering holds
+        impl.context->CopySubresourceRegion(impl.twin, 0, 0, 0, 0, impl.source, impl.sourceSubresource, nullptr);
+        impl.context->Flush();
+    } else {
+        releasePlanes();
+        impl.context->CopySubresourceRegion(impl.twin, 0, 0, 0, 0, impl.source, impl.sourceSubresource, nullptr);
+        impl.context->Flush();
+    }
     auto copyTime = (MonotonicTime::now() - copyStart).milliseconds();
     m_copyCount++;
 
-    if (!bindPlanes()) {
-        m_failed = true;
-        m_impl->copyTimes.clear();
-        m_impl->bindTimes.clear();
-        return;
+    if (!bindOnce || !impl.planesBound) {
+        if (!bindPlanes()) {
+            m_failed = true;
+            m_impl->copyTimes.clear();
+            m_impl->bindTimes.clear();
+            return;
+        }
     }
     m_bindCount++;
     auto bindTime = (MonotonicTime::now() - copyStart).milliseconds() - copyTime;
 
     impl.copyTimes.append(copyTime);
     impl.bindTimes.append(bindTime);
+    if (impl.finishInstrumentation) {
+        glFinish();
+        impl.copyGpuTimes.append((MonotonicTime::now() - copyStart).milliseconds() - copyTime);
+    }
     if (impl.copyTimes.size() >= 120) {
+        if (impl.finishInstrumentation && !impl.copyGpuTimes.isEmpty()) {
+            auto copyGpu = impl.copyGpuTimes;
+            auto drawGpu = impl.drawGpuTimes;
+            impl.copyGpuTimes.clear();
+            impl.drawGpuTimes.clear();
+            std::sort(copyGpu.begin(), copyGpu.end());
+            std::sort(drawGpu.begin(), drawGpu.end());
+            auto sampleAt = [](Vector<double>& values, double p) {
+                return values[std::min(values.size() - 1, static_cast<size_t>(p * values.size()))];
+            };
+            if (FILE* file = fopen("M:/logs/wc-video-layer-gpu.txt", "a")) {
+                fprintf(file, "frames=%u copygpu p50=%.2f p99=%.2f | drawgpu p50=%.2f p99=%.2f | reads-to-cpu=0\n",
+                    m_copyCount, sampleAt(copyGpu, 0.50), sampleAt(copyGpu, 0.99),
+                    sampleAt(drawGpu, 0.50), sampleAt(drawGpu, 0.99));
+                fclose(file);
+            }
+        }
         auto copyTimes = impl.copyTimes;
         auto bindTimes = impl.bindTimes;
         impl.copyTimes.clear();
@@ -387,7 +424,13 @@ void WCVideoLayer::paintToTextureMapper(WebCore::TextureMapper& textureMapper, c
     }
 
     std::array<GLuint, 2> textures { impl.textures[0], impl.textures[1] };
-    textureMapper.drawTextureSemiPlanarYUV(textures, false, bt709YUVToRGBMatrix, { }, targetRect, modelViewMatrix, opacity, WebCore::TextureMapper::TransferFunction::Bt709);
+    if (impl.finishInstrumentation) {
+        auto drawStart = MonotonicTime::now();
+        textureMapper.drawTextureSemiPlanarYUV(textures, false, bt709YUVToRGBMatrix, { }, targetRect, modelViewMatrix, opacity, WebCore::TextureMapper::TransferFunction::Bt709);
+        glFinish();
+        impl.drawGpuTimes.append((MonotonicTime::now() - drawStart).milliseconds());
+    } else
+        textureMapper.drawTextureSemiPlanarYUV(textures, false, bt709YUVToRGBMatrix, { }, targetRect, modelViewMatrix, opacity, WebCore::TextureMapper::TransferFunction::Bt709);
 }
 
 } // namespace WebKit

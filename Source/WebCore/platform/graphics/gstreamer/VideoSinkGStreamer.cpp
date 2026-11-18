@@ -56,6 +56,7 @@ static GstStaticPadTemplate s_videoSinkTemplate = GST_STATIC_PAD_TEMPLATE("sink"
 GST_DEBUG_CATEGORY_STATIC(webkitVideoSinkDebug);
 #define GST_CAT_DEFAULT webkitVideoSinkDebug
 
+
 enum {
     REPAINT_REQUESTED,
     REPAINT_CANCELLED,
@@ -224,7 +225,8 @@ static gboolean webkitVideoSinkSetCaps(GstBaseSink* baseSink, GstCaps* caps)
 
     priv->info = videoInfo;
     priv->currentCaps = caps;
-    return GST_BASE_SINK_CLASS(webkit_video_sink_parent_class)->set_caps(baseSink, caps);
+    auto result = GST_BASE_SINK_CLASS(webkit_video_sink_parent_class)->set_caps(baseSink, caps);
+    return result;
 }
 
 static gboolean webkitVideoSinkProposeAllocation(GstBaseSink* baseSink, GstQuery* query)

@@ -153,6 +153,7 @@ namespace WebCore {
 
 #if PLATFORM(WIN) && USE(GRAPHICS_LAYER_WC)
 static void stage2BridgeLog(const char* format, ...);
+static void mpStage2Log(const char* format, ...);
 
 // the bridge between the decoder and the compositor process. the decoder pool textures are decoder
 // bind only and not shareable, so each frame is gpu copied into a keyed mutex protected texture that
@@ -247,19 +248,20 @@ struct MediaPlayerPrivateGStreamer::WCVideoFrameBridge {
         if (keyedMutex->AcquireSync(0, 0) != S_OK) {
             auto waited = (WTF::MonotonicTime::now() - acquireStart).milliseconds();
             if (waited > 5 || !(m_acquireBusyCount++ % 120))
-                stage2BridgeLog("acquire busy count=%u waited=%.1f ms\n", m_acquireBusyCount, waited);
+                stage2BridgeLog("acquire busy count=%u waited=%.1f ms calls=%u ok=%u\n", m_acquireBusyCount, waited, m_callCount, m_pushCount);
             return false;
         }
         auto copyStart = WTF::MonotonicTime::now();
         context->CopySubresourceRegion(sharedTexture, 0, 0, 0, 0, source, subresource, nullptr);
         auto copyDone = WTF::MonotonicTime::now();
-        context->Flush();
+        // no per frame flush, release sync on the keyed mutex is what orders the gpu work for the reader
         auto flushDone = WTF::MonotonicTime::now();
         keyedMutex->ReleaseSync(1);
         sequence++;
         auto total = (WTF::MonotonicTime::now() - start).milliseconds();
-        if (!(sequence % 60))
-            stage2BridgeLog("push %u total=%.1f copy=%.1f flush=%.1f\n", sequence, total, (copyDone - copyStart).milliseconds(), (flushDone - copyDone).milliseconds());
+        m_pushCount++;
+        if (!(m_pushCount % 60))
+            stage2BridgeLog("bridge calls=%u ok=%u acquireFail=%u total=%.1f copy=%.1f\n", m_callCount, m_pushCount, m_acquireBusyCount, total, (copyDone - copyStart).milliseconds());
         return true;
     }
 
@@ -269,6 +271,8 @@ struct MediaPlayerPrivateGStreamer::WCVideoFrameBridge {
     IDXGIKeyedMutex* keyedMutex { nullptr };
     HANDLE sharedHandle { nullptr };
     unsigned m_acquireBusyCount { 0 };
+    unsigned m_pushCount { 0 };
+    unsigned m_callCount { 0 };
     uint32_t width { 0 };
     uint32_t height { 0 };
     DXGI_FORMAT format { DXGI_FORMAT_UNKNOWN };
@@ -2393,6 +2397,7 @@ void MediaPlayerPrivateGStreamer::handleMessage(GstMessage* message)
         }
 
         GST_ERROR_OBJECT(pipeline(), "%s (url=%s) (code=%d)", err->message, m_url.string().utf8(), err->code);
+        mpStage2Log("bus ERROR %s (domain=%u code=%d) from %s\n", err->message, err->domain, err->code, GST_OBJECT_NAME(GST_MESSAGE_SRC(message)));
 
         m_errorMessage = String(byteCast<char8_t>(unsafeSpan(err->message)));
 #if ENABLE(MEDIA_TELEMETRY)
@@ -4592,6 +4597,19 @@ static bool wcStage2TexturePathEnabled()
 }
 
 #if PLATFORM(WIN) && USE(GRAPHICS_LAYER_WC)
+static void mpStage2Log(const char* format, ...)
+{
+    va_list args;
+    va_start(args, format);
+    if (FILE* file = fopen("M:/logs/mp-errors.txt", "a")) {
+        vfprintf(file, format, args);
+        fclose(file);
+    }
+    va_end(args);
+}
+#endif
+
+#if PLATFORM(WIN) && USE(GRAPHICS_LAYER_WC)
 static void stage2BridgeLog(const char* format, ...)
 {
     va_list args;
@@ -4612,6 +4630,8 @@ void MediaPlayerPrivateGStreamer::pushFrameToWCPlatformLayer(GRefPtr<GstSample>&
 {
     if (!m_wcPlatformLayer)
         return;
+    if (!m_wcFrameBridge && m_wcBridgeCalls++ == 0)
+        stage2BridgeLog("bridge first call\n");
     GstBuffer* buffer = gst_sample_get_buffer(sample.get());
     GstMemory* memory = buffer ? gst_buffer_peek_memory(buffer, 0) : nullptr;
     if (!memory || !gst_is_d3d11_memory(memory)) {
@@ -4621,6 +4641,8 @@ void MediaPlayerPrivateGStreamer::pushFrameToWCPlatformLayer(GRefPtr<GstSample>&
         }
         return;
     }
+    if (m_wcFrameBridge)
+        m_wcFrameBridge->m_callCount++;
     auto* d3dMemory = GST_D3D11_MEMORY_CAST(memory);
     ID3D11Resource* resource = gst_d3d11_memory_get_resource_handle(d3dMemory);
     ID3D11Texture2D* source = nullptr;

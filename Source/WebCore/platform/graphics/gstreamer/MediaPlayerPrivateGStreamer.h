@@ -473,6 +473,7 @@ protected:
     bool m_wcBridgeWarned { false };
     bool m_wcBridgeFrameLogged { false };
     unsigned m_wcBridgePushCount { 0 };
+    unsigned m_wcBridgeCalls { 0 };
 #endif
 
     mutable IntSize m_videoSizeFromCaps;

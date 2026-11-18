@@ -64,8 +64,11 @@ struct FrameHistogram {
     WTF::Vector<double> gpuSamples;
     WTF::Vector<double> swapSamples;
 
-    void add(double milliseconds, double paintMilliseconds, double gpuMilliseconds, double swapMilliseconds)
+    int acceleratedLayers { 0 };
+
+    void add(double milliseconds, double paintMilliseconds, double gpuMilliseconds, double swapMilliseconds, int acceleratedLayersValue)
     {
+        acceleratedLayers = acceleratedLayersValue;
         samples.append(milliseconds);
         paintSamples.append(paintMilliseconds);
         gpuSamples.append(gpuMilliseconds);
@@ -86,11 +89,11 @@ struct FrameHistogram {
                 overBudget++;
         }
         if (FILE* file = fopen("M:/logs/frames.txt", "a")) {
-            fprintf(file, "n=%zu total p50=%.2f p90=%.2f | paint p50=%.2f p99=%.2f | gpu p50=%.2f p99=%.2f | swap p50=%.2f p90=%.2f max=%.2f | over10ms=%zu\n",
+            fprintf(file, "n=%zu total p50=%.2f p90=%.2f | paint p50=%.2f p99=%.2f | gpu p50=%.2f p99=%.2f | swap p50=%.2f p90=%.2f max=%.2f | accel=%d | over10ms=%zu\n",
                 samples.size(), at(samples, 0.50), at(samples, 0.90),
                 at(paintSamples, 0.50), at(paintSamples, 0.99),
                 at(gpuSamples, 0.50), at(gpuSamples, 0.99),
-                at(swapSamples, 0.50), at(swapSamples, 0.90), swapSamples.last(), overBudget);
+                at(swapSamples, 0.50), at(swapSamples, 0.90), swapSamples.last(), acceleratedLayers, overBudget);
             fclose(file);
         }
         samples.clear();
@@ -415,8 +418,14 @@ std::optional<UpdateInfo> WCScene::update(WCUpdateInfo&& update)
 #endif
     }
 #if USE(GSTREAMER)
-    if (m_stage2TextureTest || m_frameHistogramTest)
-        frameHistogram().add((MonotonicTime::now() - frameStart).milliseconds(), paintMilliseconds, gpuMilliseconds, swapMilliseconds);
+    if (m_stage2TextureTest || m_frameHistogramTest) {
+        int acceleratedLayers = 0;
+        for (auto& layer : m_layers.values()) {
+            if (layer->contentBuffer)
+                acceleratedLayers++;
+        }
+        frameHistogram().add((MonotonicTime::now() - frameStart).milliseconds(), paintMilliseconds, gpuMilliseconds, swapMilliseconds, acceleratedLayers);
+    }
 #endif
     return result;
 }

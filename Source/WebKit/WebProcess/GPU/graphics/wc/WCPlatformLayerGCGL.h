@@ -33,22 +33,9 @@
 
 namespace WebKit {
 
-class WCPlatformLayerGCGL : public WebCore::WCPlatformLayer {
-public:
-    Vector<WCContentBufferIdentifier> takeContentBufferIdentifiers()
-    {
-        return std::exchange(m_contentBufferIdentifiers, { });
-    }
-
-    void addContentBufferIdentifier(WCContentBufferIdentifier contentBuffer)
-    {
-        m_contentBufferIdentifiers.append(contentBuffer);
-        // FIXME: TextureMapperGCGLPlatformLayer doesn't support double buffering yet.
-        ASSERT(m_contentBufferIdentifiers.size() == 1);
-    }
-
-private:
-    Vector<WCContentBufferIdentifier> m_contentBufferIdentifiers;
+// the identifier carriage moved to WebCore::WCPlatformLayer so video layers can use it too, this
+// subclass stays as the webgl specific type in case it needs per context state later.
+class WCPlatformLayerGCGL final : public WebCore::WCPlatformLayer {
 };
 
 } // namespace WebKit

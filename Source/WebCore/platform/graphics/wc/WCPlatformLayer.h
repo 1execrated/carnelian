@@ -26,16 +26,26 @@
 #pragma once
 
 #include "TextureMapperPlatformLayer.h"
+#include <utility>
 #include <wtf/TZoneMallocInlines.h>
+#include <wtf/Vector.h>
 
 namespace WebCore {
 
 class WCPlatformLayer : public TextureMapperPlatformLayer {
     WTF_MAKE_TZONE_ALLOCATED_INLINE(WCPlatformLayer);
+public:
+    // a platform layer that draws its contents elsewhere, for example in the gpu process, hands the
+    // compositor a content buffer identifier instead of pixels. webgl was the first producer, video
+    // is the second, so the carriage lives here rather than in one subclass.
+    Vector<uint64_t> takeContentBufferIdentifiers() { return std::exchange(m_contentBufferIdentifiers, { }); }
+    void addContentBufferIdentifier(uint64_t identifier) { m_contentBufferIdentifiers.append(identifier); }
 
 private:
     // TextureMapperPlatformLayer
     void paintToTextureMapper(TextureMapper&, const FloatRect&, const TransformationMatrix&, float) final { }
+
+    Vector<uint64_t> m_contentBufferIdentifiers;
 };
 
 } // namespace WebKit

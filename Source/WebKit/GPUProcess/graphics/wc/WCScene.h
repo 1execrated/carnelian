@@ -60,6 +60,10 @@ public:
     void initialize(WCSceneContext&);
     std::optional<UpdateInfo> update(WCUpdateInfo&&);
 
+    // a gpu process side platform layer, video today, asks for a repaint without a web process layer
+    // update, the scene caches the last frame state and paints again.
+    void scheduleRepaint();
+
 private:
     struct Layer;
     using LayerMap = HashMap<WebCore::PlatformLayerIdentifier, std::unique_ptr<Layer>>;
@@ -68,8 +72,15 @@ private:
     WCSceneContext* m_context { nullptr };
     std::unique_ptr<WebCore::TextureMapper> m_textureMapper;
     WebCore::TextureMapperFPSCounter m_fpsCounter;
+    void repaintLastFrame();
+
     LayerMap m_layers;
     bool m_usesOffscreenRendering;
+    bool m_repaintScheduled { false };
+    bool m_hasFrameState { false };
+    WebCore::IntSize m_lastViewport;
+    bool m_lastOffscreenFrame { false };
+    Markable<WebCore::PlatformLayerIdentifier> m_rootLayerID;
 #if USE(GSTREAMER)
     // stage 2 compositor half, only created when WEBKIT_STAGE2_TEXTURE_TEST is set
     std::unique_ptr<WCVideoLayer> m_videoLayer;

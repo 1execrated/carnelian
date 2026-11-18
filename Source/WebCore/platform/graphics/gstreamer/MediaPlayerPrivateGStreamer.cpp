@@ -191,6 +191,11 @@ struct MediaPlayerPrivateGStreamer::WCVideoFrameBridge {
         if (!sourceDevice)
             return false;
 
+        static ID3D11Device* s_loggedDevice = nullptr;
+        if (device != s_loggedDevice) {
+            s_loggedDevice = device;
+            stage2BridgeLog("bridge device %p (removed=0x%08lx)\n", (void*)device, static_cast<unsigned long>(device->GetDeviceRemovedReason()));
+        }
         if (device == sourceDevice && width == sourceDesc.Width && height == sourceDesc.Height)
             return sourceDevice->Release(), true;
 
@@ -212,7 +217,7 @@ struct MediaPlayerPrivateGStreamer::WCVideoFrameBridge {
         // and it is also the one that gives a GetSharedHandle usable by another process.
         desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
         if (FAILED(device->CreateTexture2D(&desc, nullptr, &sharedTexture)) || !sharedTexture) {
-            stage2BridgeLog("bridge texture create failed\n");
+            stage2BridgeLog("bridge texture create failed hr=0x%08lx deviceRemoved=0x%08lx\n", static_cast<unsigned long>(device->GetDeviceRemovedReason()), static_cast<unsigned long>(device->GetDeviceRemovedReason()));
             reset();
             return false;
         }
@@ -224,7 +229,7 @@ struct MediaPlayerPrivateGStreamer::WCVideoFrameBridge {
         HRESULT hr = dxgiResource->GetSharedHandle(&sharedHandle);
         dxgiResource->Release();
         if (FAILED(hr) || !sharedHandle) {
-            stage2BridgeLog("bridge GetSharedHandle failed hr=0x%08lx\n", static_cast<unsigned long>(hr));
+            stage2BridgeLog("bridge GetSharedHandle failed hr=0x%08lx deviceRemoved=0x%08lx\n", static_cast<unsigned long>(hr), static_cast<unsigned long>(device->GetDeviceRemovedReason()));
             reset();
             return false;
         }

@@ -69,7 +69,6 @@ static const std::array<GLfloat, 16> bt709YUVToRGBMatrix {
 };
 
 struct WCVideoLayer::Impl {
-    unsigned paintRetryCount { 0 };
     EGLDisplay display { EGL_NO_DISPLAY };
     EGLConfig config { nullptr };
     EGLSurface surfaces[2] { EGL_NO_SURFACE, EGL_NO_SURFACE };
@@ -493,16 +492,6 @@ void WCVideoLayer::paintToTextureMapper(WebCore::TextureMapper& textureMapper, c
         impl.externalPaintCount++;
         auto copyStart = MonotonicTime::now();
         bool handoff = !impl.externalMutex || impl.externalMutex->AcquireSync(1, 0) == S_OK;
-        if (!handoff) {
-            // the producer still owns the texture. without asking for another paint nobody would ever
-            // retry, the producer would keep failing its acquire and the layer would freeze on the one
-            // frame it managed to show. damage again and let the next tick retry.
-            impl.paintRetryCount++;
-            if (impl.paintRetryCount <= 3 || !(impl.paintRetryCount % 300))
-                externalSourceLog("external paint acquire retry %u\n", impl.paintRetryCount);
-            if (auto* layerClient = client())
-                layerClient->setPlatformLayerNeedsDisplay();
-        }
         if (handoff) {
             auto a = MonotonicTime::now();
             releasePlanes();

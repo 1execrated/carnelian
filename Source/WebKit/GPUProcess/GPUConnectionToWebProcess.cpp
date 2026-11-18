@@ -167,6 +167,9 @@
 
 #if USE(GRAPHICS_LAYER_WC)
 #include "RemoteWCLayerTreeHost.h"
+#if USE(GSTREAMER)
+#include "WCVideoLayerManager.h"
+#endif
 #include "WCContentBufferManager.h"
 #include "WCRemoteFrameHostLayerManager.h"
 #endif
@@ -535,6 +538,19 @@ void GPUConnectionToWebProcess::releaseWCLayerTreeHost(WebKit::WCLayerTreeHostId
 {
     m_remoteWCLayerTreeHostMap.remove(identifier);
 }
+
+#if USE(GSTREAMER)
+void GPUConnectionToWebProcess::createWCVideoLayer(WebCore::FloatSize size, CompletionHandler<void(uint64_t)>&& completionHandler)
+{
+    auto identifier = WCVideoLayerManager::singleton().createLayer(m_webProcessIdentifier, size);
+    completionHandler(identifier.value_or(0));
+}
+
+void GPUConnectionToWebProcess::releaseWCVideoLayer(uint64_t identifier)
+{
+    WCVideoLayerManager::singleton().destroyLayer(identifier);
+}
+#endif
 #endif
 
 bool GPUConnectionToWebProcess::allowsExitUnderMemoryPressure() const

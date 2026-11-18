@@ -53,6 +53,12 @@
 #include "TextSinkGStreamer.h"
 #include "TimeRanges.h"
 #include "VideoFrameMetadataGStreamer.h"
+
+#if PLATFORM(WIN) && USE(GRAPHICS_LAYER_WC)
+#include "WCPlatformLayer.h"
+#include "WCPlatformLayerFactory.h"
+#include <cstdlib>
+#endif
 #include "VideoSinkGStreamer.h"
 #include "VideoTrackPrivateGStreamer.h"
 #include "WebKitAudioSinkGStreamer.h"
@@ -4431,6 +4437,28 @@ void MediaPlayerPrivateGStreamer::paint(GraphicsContext& context, const FloatRec
     Ref frame = VideoFrameGStreamer::create(WTF::move(sample), { IntSize(*presentationSize), WTF::move(videoInfo) });
     context.drawVideoFrame(frame, rect, ShouldDiscardAlpha::No, { m_videoSourceOrientation });
 }
+
+#if PLATFORM(WIN) && USE(GRAPHICS_LAYER_WC)
+static bool wcStage2TexturePathEnabled()
+{
+    static bool enabled = getenv("WEBKIT_STAGE2_TEXTURE_TEST");
+    return enabled;
+}
+
+PlatformLayer* MediaPlayerPrivateGStreamer::platformLayer()
+{
+    if (!wcStage2TexturePathEnabled())
+        return nullptr;
+    if (!m_wcPlatformLayer)
+        m_wcPlatformLayer = std::unique_ptr<WCPlatformLayer>(createWCPlatformLayer());
+    return m_wcPlatformLayer.get();
+}
+
+bool MediaPlayerPrivateGStreamer::supportsAcceleratedRendering() const
+{
+    return wcStage2TexturePathEnabled();
+}
+#endif
 
 ColorSpace MediaPlayerPrivateGStreamer::colorSpace()
 {

@@ -94,6 +94,9 @@ WCVideoLayer::WCVideoLayer()
 
 WCVideoLayer::~WCVideoLayer()
 {
+    if (auto* layerClient = client())
+        layerClient->platformLayerWillBeDestroyed();
+
     auto& impl = *m_impl;
     if (impl.display != EGL_NO_DISPLAY && eglGetCurrentDisplay() == impl.display)
         releasePlanes();

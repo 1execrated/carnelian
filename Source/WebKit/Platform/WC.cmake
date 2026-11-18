@@ -36,6 +36,13 @@ list(APPEND WebKit_SERIALIZATION_IN_FILES
     WebProcess/WebPage/wc/WCUpdateInfo.serialization.in
 )
 
+if (USE_GSTREAMER)
+    list(APPEND WebKit_SOURCES
+        GPUProcess/graphics/wc/WCVideoLayerManager.cpp
+        WebProcess/WebPage/wc/WCVideoLayerProxy.cpp
+    )
+endif ()
+
 if (USE_CAIRO)
     list(APPEND WebKit_SOURCES
         UIProcess/cairo/BackingStoreCairo.cpp

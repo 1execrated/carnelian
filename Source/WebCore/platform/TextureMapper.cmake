@@ -56,10 +56,12 @@ if (USE_GRAPHICS_LAYER_WC)
     )
     list(APPEND WebCore_SOURCES
         platform/graphics/texmap/TextureMapperSparseBackingStore.cpp
+        platform/graphics/wc/WCPlatformLayerFactory.cpp
     )
     list(APPEND WebCore_PRIVATE_FRAMEWORK_HEADERS
         platform/graphics/texmap/TextureMapperSparseBackingStore.h
 
         platform/graphics/wc/WCPlatformLayer.h
+        platform/graphics/wc/WCPlatformLayerFactory.h
     )
 endif ()

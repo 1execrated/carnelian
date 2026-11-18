@@ -4670,10 +4670,17 @@ void MediaPlayerPrivateGStreamer::pushFrameToWCPlatformLayer(GRefPtr<GstSample>&
         auto handle = reinterpret_cast<uintptr_t>(m_wcFrameBridge->sharedHandle);
         auto size = IntSize(desc.Width, desc.Height);
         auto sequence = m_wcFrameBridge->sequence;
-        // only the ipc send goes to the main thread, the frame belongs to the compositor now
+        // only the ipc send and the damage request go to the main thread, the frame belongs to the
+        // compositor now. without the repaint nothing tells the page that a new video frame exists,
+        // the accelerated path skips the draw timer that used to do it.
         RunLoop::mainSingleton().dispatch([weakThis = ThreadSafeWeakPtr { *this }, handle, size, sequence]() mutable {
-            if (RefPtr protectedThis = weakThis.get(); protectedThis && protectedThis->m_wcPlatformLayer)
+            RefPtr protectedThis = weakThis.get();
+            if (!protectedThis)
+                return;
+            if (protectedThis->m_wcPlatformLayer)
                 protectedThis->m_wcPlatformLayer->updateVideoFrame(handle, size, sequence);
+            if (RefPtr player = protectedThis->m_player.get())
+                player->repaint();
         });
     } else if (!m_wcBridgeWarned) {
         m_wcBridgeWarned = true;

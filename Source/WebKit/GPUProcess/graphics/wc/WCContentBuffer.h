@@ -41,6 +41,7 @@ public:
     class Client {
     public:
         virtual void platformLayerWillBeDestroyed() = 0;
+        virtual void platformLayerNeedsDisplay() { }
     };
     
     WCContentBuffer(WCContentBufferManager& manager, WebCore::ProcessIdentifier processIdentifier, WebCore::TextureMapperPlatformLayer* platformLayer)
@@ -78,7 +79,11 @@ private:
             m_client->platformLayerWillBeDestroyed();
         m_manager.removeContentBuffer(m_processIdentifier, *this);
     }
-    void setPlatformLayerNeedsDisplay() override { }
+    void setPlatformLayerNeedsDisplay() override
+    {
+        if (m_client)
+            m_client->platformLayerNeedsDisplay();
+    }
 
     WCContentBufferManager& m_manager;
     WebCore::ProcessIdentifier m_processIdentifier;

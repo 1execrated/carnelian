@@ -393,6 +393,8 @@ void WCVideoLayer::destroySyntheticSource()
 void WCVideoLayer::setExternalTexture(uint64_t sharedHandle, const WebCore::IntSize& size, uint32_t sequence)
 {
     auto& impl = *m_impl;
+    if (auto* layerClient = client())
+        layerClient->setPlatformLayerNeedsDisplay();
     if (!impl.externalMode) {
         if (FILE* file = fopen("M:/logs/wc-video-layer.txt", "a")) {
             fprintf(file, "external source arrives handle=%llu size=%dx%d seq=%u\n", static_cast<unsigned long long>(sharedHandle), size.width(), size.height(), sequence);

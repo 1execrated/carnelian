@@ -46,6 +46,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <wtf/MonotonicTime.h>
+#include <wtf/RunLoop.h>
 #include <wtf/Vector.h>
 #include <wtf/TZoneMallocInlines.h>
 
@@ -119,7 +120,8 @@ WTF_MAKE_TZONE_ALLOCATED_IMPL(WCScene);
 struct WCScene::Layer final : public WCContentBuffer::Client {
     WTF_MAKE_TZONE_ALLOCATED_INLINE(WCScene::Layer);
 public:
-    Layer() = default;
+    explicit Layer(WCScene& scene)
+        : scene(scene) { }
     ~Layer()
     {
         if (contentBuffer)
@@ -134,6 +136,13 @@ public:
         contentBuffer = nullptr;
         texmapLayer.setContentsLayer(nullptr);
     }
+
+    void platformLayerNeedsDisplay() override
+    {
+        scene.scheduleRepaint();
+    }
+
+    WCScene& scene;
 
     WebCore::TextureMapperLayer texmapLayer;
     std::unique_ptr<WebCore::TextureMapperSparseBackingStore> backingStore;
@@ -170,6 +179,44 @@ WCScene::~WCScene()
     m_textureMapper = nullptr;
 }
 
+void WCScene::scheduleRepaint()
+{
+    if (m_repaintScheduled || !m_hasFrameState)
+        return;
+    m_repaintScheduled = true;
+    RunLoop::mainSingleton().dispatch([this] {
+        m_repaintScheduled = false;
+        repaintLastFrame();
+    });
+}
+
+void WCScene::repaintLastFrame()
+{
+    static unsigned s_repaintCount = 0;
+    ++s_repaintCount;
+    if (m_frameHistogramTest && !(s_repaintCount % 60)) {
+        if (FILE* file = fopen("M:/logs/scene-repaints.txt", "a")) {
+            fprintf(file, "gpu repaint %u\n", s_repaintCount);
+            fclose(file);
+        }
+    }
+    // only the plain on screen path is repainted here, the offscreen and remote context paths need the
+    // web process to drive them, video frames never use those.
+    if (!m_hasFrameState || m_lastOffscreenFrame)
+        return;
+    if (!m_context->makeContextCurrent())
+        return;
+    glViewport(0, 0, m_lastViewport.width(), m_lastViewport.height());
+    m_textureMapper->beginPainting(WebCore::TextureMapper::FlipY::No, nullptr);
+    if (!m_rootLayerID)
+        return;
+    auto root = m_layers.get(*m_rootLayerID);
+    if (root)
+        root->texmapLayer.paint(*m_textureMapper);
+    m_textureMapper->endPainting();
+    m_context->swapBuffers();
+}
+
 std::optional<UpdateInfo> WCScene::update(WCUpdateInfo&& update)
 {
     if (!m_context->makeContextCurrent())
@@ -180,7 +227,7 @@ std::optional<UpdateInfo> WCScene::update(WCUpdateInfo&& update)
     m_textureMapper->releaseUnusedTexturesNow();
 
     for (auto id : update.addedLayers) {
-        auto layer = makeUnique<Layer>();
+        auto layer = makeUnique<Layer>(*this);
         m_layers.add(id, WTF::move(layer));
     }
 
@@ -330,6 +377,11 @@ std::optional<UpdateInfo> WCScene::update(WCUpdateInfo&& update)
 
     auto rootLayer = &m_layers.get(*update.rootLayer)->texmapLayer;
     rootLayer->applyAnimationsRecursively(MonotonicTime::now());
+
+    m_hasFrameState = true;
+    m_lastViewport = update.viewport;
+    m_lastOffscreenFrame = m_usesOffscreenRendering || static_cast<bool>(update.remoteContextHostedIdentifier);
+    m_rootLayerID = update.rootLayer;
 
 #if USE(GSTREAMER)
     if (m_stage2OverlayTest) {

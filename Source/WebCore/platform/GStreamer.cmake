@@ -91,6 +91,18 @@ if (ENABLE_VIDEO)
         )
     endif ()
 
+    if (WIN32 AND NOT USE_GSTREAMER_FULL)
+        # the d3d11 plugin library, stage 2 shares decoded frames across processes
+        list(APPEND WebCore_SYSTEM_INCLUDE_DIRECTORIES
+            ${GSTREAMER_D3D11_INCLUDE_DIRS}
+        )
+        list(APPEND WebCore_LIBRARIES
+            ${GSTREAMER_D3D11_LIBRARIES}
+            d3d11
+            dxgi
+        )
+    endif ()
+
     if (USE_GSTREAMER_MPEGTS AND NOT USE_GSTREAMER_FULL)
         list(APPEND WebCore_SYSTEM_INCLUDE_DIRECTORIES
             ${GSTREAMER_MPEGTS_INCLUDE_DIRS}

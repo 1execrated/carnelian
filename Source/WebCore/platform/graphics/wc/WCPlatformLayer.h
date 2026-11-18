@@ -38,7 +38,7 @@ public:
     // a platform layer that draws its contents elsewhere, for example in the gpu process, hands the
     // compositor a content buffer identifier instead of pixels. webgl was the first producer, video
     // is the second, so the carriage lives here rather than in one subclass.
-    Vector<uint64_t> takeContentBufferIdentifiers() { return std::exchange(m_contentBufferIdentifiers, { }); }
+    virtual Vector<uint64_t> takeContentBufferIdentifiers() { return std::exchange(m_contentBufferIdentifiers, { }); }
     void addContentBufferIdentifier(uint64_t identifier) { m_contentBufferIdentifiers.append(identifier); }
 
 private:

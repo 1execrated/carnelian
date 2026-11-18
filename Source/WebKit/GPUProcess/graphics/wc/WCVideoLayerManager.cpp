@@ -40,9 +40,35 @@ std::optional<uint64_t> WCVideoLayerManager::createLayer(WebCore::ProcessIdentif
     if (!identifier)
         return std::nullopt;
     auto value = identifier->toUInt64();
+    m_processIdentifier = processIdentifier;
     m_layers.add(value, WTF::move(layer));
     WTFLogAlways("WCVideoLayerManager: created layer %llu for the web process", static_cast<unsigned long long>(value));
     return value;
+}
+
+std::optional<uint64_t> WCVideoLayerManager::acquireIdentifier(uint64_t identifier)
+{
+    auto* layer = m_layers.get(identifier);
+    if (!layer)
+        return std::nullopt;
+    if (!m_processIdentifier)
+        return std::nullopt;
+    auto contentBufferIdentifier = WCContentBufferManager::singleton().acquireContentBufferIdentifier(*m_processIdentifier, layer);
+    if (!contentBufferIdentifier)
+        return std::nullopt;
+    return contentBufferIdentifier->toUInt64();
+}
+
+void WCVideoLayerManager::updateTexture(uint64_t identifier, uint64_t sharedHandle, WebCore::IntSize size, uint32_t sequence)
+{
+    auto* layer = m_layers.get(identifier);
+    if (!layer)
+        return;
+    if (FILE* file = fopen("M:/logs/wc-video-layer.txt", "a")) {
+        fprintf(file, "update texture handle=%llu size=%dx%d seq=%u\n", static_cast<unsigned long long>(sharedHandle), size.width(), size.height(), sequence);
+        fclose(file);
+    }
+    layer->setExternalTexture(sharedHandle, size, sequence);
 }
 
 void WCVideoLayerManager::destroyLayer(uint64_t identifier)

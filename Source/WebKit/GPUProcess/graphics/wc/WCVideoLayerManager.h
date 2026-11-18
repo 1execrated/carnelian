@@ -19,7 +19,9 @@
 #if USE(GRAPHICS_LAYER_WC) && USE(GSTREAMER)
 
 #include <WebCore/FloatSize.h>
+#include <WebCore/IntSize.h>
 #include <WebCore/ProcessIdentifier.h>
+#include <optional>
 #include <wtf/HashMap.h>
 #include <wtf/NeverDestroyed.h>
 
@@ -36,10 +38,13 @@ public:
     static WCVideoLayerManager& singleton();
 
     std::optional<uint64_t> createLayer(WebCore::ProcessIdentifier, WebCore::FloatSize);
+    std::optional<uint64_t> acquireIdentifier(uint64_t identifier);
+    void updateTexture(uint64_t identifier, uint64_t sharedHandle, WebCore::IntSize, uint32_t sequence);
     void destroyLayer(uint64_t identifier);
 
 private:
     HashMap<uint64_t, std::unique_ptr<WCVideoLayer>> m_layers;
+    std::optional<WebCore::ProcessIdentifier> m_processIdentifier;
 };
 
 } // namespace WebKit

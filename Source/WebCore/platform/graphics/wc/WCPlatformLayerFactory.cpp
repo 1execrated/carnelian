@@ -19,22 +19,22 @@
 
 #if USE(GRAPHICS_LAYER_WC)
 
-#include "WCPlatformLayer.h"
+#include "WCMediaPlatformLayer.h"
 
 namespace WebCore {
 
-static WCPlatformLayerFactory& platformLayerFactory()
+static WCMediaPlatformLayerFactory& platformLayerFactory()
 {
-    static WCPlatformLayerFactory factory { nullptr };
+    static WCMediaPlatformLayerFactory factory { nullptr };
     return factory;
 }
 
-void setWCPlatformLayerFactory(WCPlatformLayerFactory factory)
+void setWCMediaPlatformLayerFactory(WCMediaPlatformLayerFactory factory)
 {
     platformLayerFactory() = factory;
 }
 
-WCPlatformLayer* createWCPlatformLayer()
+WCMediaPlatformLayer* createWCMediaPlatformLayer()
 {
     if (auto factory = platformLayerFactory())
         return factory();

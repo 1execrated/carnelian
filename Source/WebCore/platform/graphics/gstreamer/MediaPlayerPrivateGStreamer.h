@@ -42,6 +42,7 @@
 #include <glib.h>
 #include <gst/gst.h>
 #include <gst/pbutils/install-plugins.h>
+#include <atomic>
 #include <wtf/Atomics.h>
 #include <wtf/Condition.h>
 #include <wtf/DataMutex.h>
@@ -92,7 +93,7 @@ class IntSize;
 class IntRect;
 
 #if PLATFORM(WIN) && USE(GRAPHICS_LAYER_WC)
-class WCPlatformLayer;
+class WCMediaPlatformLayer;
 #endif
 
 #if USE(COORDINATED_GRAPHICS)
@@ -464,7 +465,14 @@ protected:
     GRefPtr<GstSample> m_sample WTF_GUARDED_BY_LOCK(m_sampleMutex);
 
 #if PLATFORM(WIN) && USE(GRAPHICS_LAYER_WC)
-    std::unique_ptr<WCPlatformLayer> m_wcPlatformLayer;
+    struct WCVideoFrameBridge;
+    void pushFrameToWCPlatformLayer(GRefPtr<GstSample>&&);
+    std::unique_ptr<WCMediaPlatformLayer> m_wcPlatformLayer;
+    std::unique_ptr<WCVideoFrameBridge> m_wcFrameBridge;
+    std::atomic<bool> m_wcAcceleratedPath { false };
+    bool m_wcBridgeWarned { false };
+    bool m_wcBridgeFrameLogged { false };
+    unsigned m_wcBridgePushCount { 0 };
 #endif
 
     mutable IntSize m_videoSizeFromCaps;

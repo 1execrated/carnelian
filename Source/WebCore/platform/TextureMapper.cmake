@@ -62,6 +62,7 @@ if (USE_GRAPHICS_LAYER_WC)
         platform/graphics/texmap/TextureMapperSparseBackingStore.h
 
         platform/graphics/wc/WCPlatformLayer.h
+        platform/graphics/wc/WCMediaPlatformLayer.h
         platform/graphics/wc/WCPlatformLayerFactory.h
     )
 endif ()

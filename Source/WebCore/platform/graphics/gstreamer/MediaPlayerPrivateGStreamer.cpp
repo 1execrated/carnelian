@@ -4332,6 +4332,14 @@ bool MediaPlayerPrivateGStreamer::isSeamlessSeekingEnabled() const
     if (!player) [[unlikely]]
         return false;
 
+#if PLATFORM(WIN)
+    // the segment seek loop stalls after a few minutes on windows, currentTime freezes while the decoder
+    // keeps producing frames, a flush seek loop restarts cleanly and holds up in an 8 minute 4k60 soak.
+    // WEBKIT_ENABLE_SEAMLESS_SEEK keeps the old behaviour for comparison.
+    if (!getenv("WEBKIT_ENABLE_SEAMLESS_SEEK"))
+        return false;
+#endif
+
     // Seamless seeking makes more sense for videos, in order to avoid a frame flushing when looping
     // back to the beginning of the media.
     if (!player->isVideoPlayer())

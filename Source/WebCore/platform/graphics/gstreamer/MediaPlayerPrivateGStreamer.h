@@ -91,6 +91,10 @@ class GraphicsContextGL;
 class IntSize;
 class IntRect;
 
+#if PLATFORM(WIN) && USE(GRAPHICS_LAYER_WC)
+class WCPlatformLayer;
+#endif
+
 #if USE(COORDINATED_GRAPHICS)
 class CoordinatedPlatformLayerBufferProxy;
 #endif
@@ -193,6 +197,13 @@ public:
     bool supportsAcceleratedRendering() const override { return true; }
     void setPlatformLayerBufferProxy(Ref<CoordinatedPlatformLayerBufferProxy>&&) override;
     RefPtr<CoordinatedPlatformLayerBufferProxy> platformLayerBufferProxy() const override;
+#endif
+
+#if PLATFORM(WIN) && USE(GRAPHICS_LAYER_WC)
+    // stage 2, the wc video layer the compositor samples, gated by WEBKIT_STAGE2_TEXTURE_TEST until
+    // the real d3d11 frame source is wired in.
+    PlatformLayer* platformLayer() override;
+    bool supportsAcceleratedRendering() const override;
 #endif
 
 #if ENABLE(ENCRYPTED_MEDIA)
@@ -451,6 +462,10 @@ protected:
 
     mutable Lock m_sampleMutex;
     GRefPtr<GstSample> m_sample WTF_GUARDED_BY_LOCK(m_sampleMutex);
+
+#if PLATFORM(WIN) && USE(GRAPHICS_LAYER_WC)
+    std::unique_ptr<WCPlatformLayer> m_wcPlatformLayer;
+#endif
 
     mutable IntSize m_videoSizeFromCaps;
     mutable FloatSize m_videoSize;

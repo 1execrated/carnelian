@@ -40,6 +40,7 @@
 #include "SharedPreferencesForWebProcess.h"
 #include "WebGPUIdentifier.h"
 #include <WebCore/ImageBuffer.h>
+#include <WebCore/FloatSize.h>
 #include <WebCore/ImageBufferTransferIdentifier.h>
 #include <WebCore/IntDegrees.h>
 #include <WebCore/NowPlayingManager.h>
@@ -363,6 +364,10 @@ private:
 #if USE(GRAPHICS_LAYER_WC)
     void createWCLayerTreeHost(WebKit::WCLayerTreeHostIdentifier, uint64_t nativeWindow, bool usesOffscreenRendering);
     void releaseWCLayerTreeHost(WebKit::WCLayerTreeHostIdentifier);
+#if USE(GSTREAMER)
+    void createWCVideoLayer(WebCore::FloatSize, CompletionHandler<void(uint64_t)>&&);
+    void releaseWCVideoLayer(uint64_t identifier);
+#endif
 #endif
 
     // IPC::Connection::Client

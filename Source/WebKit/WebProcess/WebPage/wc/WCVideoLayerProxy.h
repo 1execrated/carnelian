@@ -1,0 +1,40 @@
+/*
+ * Copyright (C) 2026 carnelian
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ * 1.  Redistributions of source code must retain the above copyright
+ * notice, this list of conditions and the following disclaimer.
+ * 2.  Redistributions in binary form must reproduce the above copyright
+ * notice, this list of conditions and the following disclaimer in the
+ * documentation and/or other materials provided with the distribution.
+ *
+ * THIS SOFTWARE IS PROVIDED BY APPLE INC. AND ITS CONTRIBUTORS "AS IS" AND ANY
+ * EXPRESS OR IMPLIED WARRANTIES ARE DISCLAIMED.
+ */
+
+#pragma once
+
+#if USE(GRAPHICS_LAYER_WC) && USE(GSTREAMER)
+
+#include <WebCore/WCPlatformLayer.h>
+
+namespace WebKit {
+
+// the web process half of the stage 2 video layer. it asks the gpu process for a WCVideoLayer and
+// hands its content buffer identifier to the wc scene through the platform layer path, so a real
+// video element's graphics layer samples the compositor side texture instead of a cpu bitmap.
+class WCVideoLayerProxy final : public WebCore::WCPlatformLayer {
+    WTF_MAKE_TZONE_ALLOCATED_INLINE(WCVideoLayerProxy);
+public:
+    WCVideoLayerProxy();
+    ~WCVideoLayerProxy() final;
+
+private:
+    uint64_t m_identifier { 0 };
+};
+
+} // namespace WebKit
+
+#endif // USE(GRAPHICS_LAYER_WC) && USE(GSTREAMER)

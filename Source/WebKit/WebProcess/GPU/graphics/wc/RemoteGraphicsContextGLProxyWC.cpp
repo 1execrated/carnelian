@@ -95,7 +95,7 @@ void RemoteGraphicsContextGLProxyWC::prepareForDisplay()
     auto& [contentBuffer] = sendResult.reply();
     if (!contentBuffer)
         return;
-    static_cast<WCPlatformLayerGCGL*>(m_layerContentsDisplayDelegate->platformLayer())->addContentBufferIdentifier(*contentBuffer);
+    static_cast<WCPlatformLayerGCGL*>(m_layerContentsDisplayDelegate->platformLayer())->addContentBufferIdentifier(contentBuffer->toUInt64());
 }
 
 }

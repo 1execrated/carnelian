@@ -626,10 +626,13 @@ void GraphicsLayerWC::flushCompositingStateForThisLayerOnly()
         update.backdropFiltersRect = backdropFiltersRect();
     if (update.changes & WCLayerChange::PlatformLayer) {
         update.platformLayer.hasLayer = m_platformLayer;
-#if ENABLE(WEBGL)
-        if (m_platformLayer)
-            update.platformLayer.identifiers = static_cast<WCPlatformLayerGCGL*>(m_platformLayer)->takeContentBufferIdentifiers();
-#endif
+        // every contents platform layer on this port descends from WCPlatformLayer, webgl today and
+        // video next, so the identifier carriage is safe to take here.
+        if (m_platformLayer) {
+            update.platformLayer.identifiers = WTF::map(static_cast<WebCore::WCPlatformLayer*>(m_platformLayer)->takeContentBufferIdentifiers(), [](uint64_t identifier) {
+                return WCContentBufferIdentifier(identifier);
+            });
+        }
     }
     if (update.changes & WCLayerChange::RemoteFrame)
         update.hostIdentifier = m_hostIdentifier;

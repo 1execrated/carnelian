@@ -44,6 +44,9 @@
 #include <WebCore/TextureMapperSparseBackingStore.h>
 #include <algorithm>
 #include <cstdio>
+#if PLATFORM(WIN)
+#include <windows.h>
+#endif
 #include <cstdlib>
 #include <wtf/MonotonicTime.h>
 #include "RemoteWCLayerTreeHost.h"
@@ -165,6 +168,7 @@ WCScene::WCScene(WebCore::ProcessIdentifier webProcessIdentifier, bool usesOffsc
     : m_webProcessIdentifier(webProcessIdentifier)
     , m_usesOffscreenRendering(usesOffscreenRendering)
 {
+    m_presentTickTest = getenv("WEBKIT_STAGE3_PRESENT_TICK");
 #if USE(GSTREAMER)
     m_stage2TextureTest = getenv("WEBKIT_STAGE2_TEXTURE_TEST");
     m_stage2OverlayTest = getenv("WEBKIT_STAGE2_OVERLAY");
@@ -175,14 +179,61 @@ WCScene::WCScene(WebCore::ProcessIdentifier webProcessIdentifier, bool usesOffsc
 
 WCScene::~WCScene()
 {
+    if (m_presentTickRunning.exchange(false)) {
+        if (m_presentTickEvent)
+            SetEvent(static_cast<HANDLE>(m_presentTickEvent));
+    }
+    if (m_presentTickThread) {
+        m_presentTickThread->waitForCompletion();
+        m_presentTickThread = nullptr;
+    }
+    if (m_presentTickEvent) {
+        CloseHandle(static_cast<HANDLE>(m_presentTickEvent));
+        m_presentTickEvent = nullptr;
+    }
     if (!m_context->makeContextCurrent())
         return;
     m_textureMapper = nullptr;
 }
 
+void WCScene::startPresentTick()
+{
+#if PLATFORM(WIN)
+    if (!m_presentTickRunning.exchange(true)) {
+        m_presentTickEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        m_presentTickThread = Thread::create("WCScene present tick"_s, [this] {
+            while (m_presentTickRunning.load()) {
+                WaitForSingleObject(static_cast<HANDLE>(m_presentTickEvent), 10);
+                if (!m_presentTickRunning.load())
+                    break;
+                if (!m_presentPending.exchange(false))
+                    continue;
+                if (m_presentPaintInFlight.exchange(true)) {
+                    m_presentPending = true;
+                    continue;
+                }
+                remoteGraphicsStreamWorkQueue().dispatch([this] {
+                    repaintLastFrame();
+                });
+            }
+        }, ThreadType::Graphics, Thread::QOS::UserInteractive);
+    }
+#endif
+}
+
 void WCScene::scheduleRepaint()
 {
-    if (m_repaintScheduled || !m_hasFrameState)
+    if (!m_hasFrameState)
+        return;
+    if (m_presentTickTest) {
+        if (!m_presentTickRunning.load())
+            startPresentTick();
+        m_presentPending = true;
+        if (m_presentTickEvent)
+            SetEvent(static_cast<HANDLE>(m_presentTickEvent));
+        return;
+    }
+    if (m_repaintScheduled)
         return;
     m_repaintScheduled = true;
     // the scene and its gl context live on the streaming work queue, not the main thread, a repaint
@@ -195,11 +246,34 @@ void WCScene::scheduleRepaint()
 
 void WCScene::repaintLastFrame()
 {
+    m_presentPaintInFlight = false;
     static unsigned s_repaintCount = 0;
     ++s_repaintCount;
     if (!m_hasFrameState || m_lastOffscreenFrame)
         return;
     auto frameStart = MonotonicTime::now();
+    if (m_presentTickTest && m_frameHistogramTest) {
+        static MonotonicTime s_lastPresent;
+        static Vector<double> s_intervals;
+        if (!s_lastPresent.isNaN()) {
+            s_intervals.append((frameStart - s_lastPresent).milliseconds());
+            if (s_intervals.size() >= 100) {
+                std::sort(s_intervals.begin(), s_intervals.end());
+                auto at = [](double p) { return s_intervals[std::min(s_intervals.size() - 1, static_cast<size_t>(p * s_intervals.size()))]; };
+                unsigned over16 = 0;
+                for (auto interval : s_intervals) {
+                    if (interval > 15.0)
+                        over16++;
+                }
+                if (FILE* file = fopen("M:/logs/tick-intervals.txt", "a")) {
+                    fprintf(file, "tick presents intervals p50=%.2f p90=%.2f min=%.2f max=%.2f over16=%u\n", at(0.50), at(0.90), s_intervals.first(), s_intervals.last(), over16);
+                    fclose(file);
+                }
+                s_intervals.clear();
+            }
+        }
+        s_lastPresent = frameStart;
+    }
     if (!m_context->makeContextCurrent())
         return;
     glViewport(0, 0, m_lastViewport.width(), m_lastViewport.height());

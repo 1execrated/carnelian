@@ -4895,8 +4895,16 @@ GstElement* MediaPlayerPrivateGStreamer::createVideoSink()
             g_object_set(sink.get(), "qos", TRUE, nullptr);
 
         if (gstObjectHasProperty(sink.get(), "max-lateness"_s)) {
+            // stage 3, 100 ms of lateness is ten frames at 100 hz and hides which frame is current, one
+            // display frame is the pacing target, behind an env var while the drop counters are read.
             uint64_t maxLateness = 100 * GST_MSECOND;
+            if (getenv("WEBKIT_STAGE3_LOW_LATENESS"))
+                maxLateness = 16666667;
             g_object_set(sink.get(), "max-lateness", maxLateness, nullptr);
+            if (FILE* file = fopen("M:/logs/stage3-lateness.txt", "a")) {
+                fprintf(file, "max-lateness %llu ns\n", static_cast<unsigned long long>(maxLateness));
+                fclose(file);
+            }
         } else {
             GST_WARNING_OBJECT(pipeline(), "video sink does not have max-lateness property. This could result in A/V "
                 "desynchronization if it does not discard buffers that are arriving late (for example quality changes "

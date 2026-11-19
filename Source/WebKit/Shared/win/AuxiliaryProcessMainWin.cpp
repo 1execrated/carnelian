@@ -42,7 +42,7 @@ void AuxiliaryProcess::platformInitialize(const AuxiliaryProcessInitializationPa
     WTF::disableCRTDebugAssertDialog();
 
     // fail closed, with containment requested a child that is not in any job object must not run free
-    if (getenv("WEBKIT_PROCESS_JOB")) {
+    if (!getenv("WEBKIT_NO_PROCESS_JOB")) {
         BOOL inJob = FALSE;
         if (!::IsProcessInJob(::GetCurrentProcess(), nullptr, &inJob) || !inJob) {
             WTFLogAlways("AuxiliaryProcessMainWin: not running inside a job object, exiting");

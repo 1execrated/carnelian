@@ -53,7 +53,9 @@ static LPCWSTR processName(ProcessLauncher::ProcessType processType)
 
 static bool jobObjectContainmentEnabled()
 {
-    static bool enabled = getenv("WEBKIT_PROCESS_JOB");
+    // default on after the speedometer and the ten minute mse gate passed under containment on
+    // 2026.11.18, WEBKIT_NO_PROCESS_JOB returns to the old launch path for comparison.
+    static bool enabled = !getenv("WEBKIT_NO_PROCESS_JOB");
     return enabled;
 }
 

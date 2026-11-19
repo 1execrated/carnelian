@@ -105,9 +105,10 @@ std::optional<ProcessMemory> memoryForProcess(ProcessID processID)
 
 class Sampler {
 public:
-    Sampler(ProcessMemoryAccount::ProcessIdentityProvider&& provider, String&& logPath, Seconds interval)
+    Sampler(ProcessMemoryAccount::ProcessIdentityProvider&& provider, String&& logPath, size_t ceilingWorkingSetBytes, Seconds interval)
         : m_provider(WTF::move(provider))
         , m_logPath(WTF::move(logPath))
+        , m_ceilingWorkingSetBytes(ceilingWorkingSetBytes)
         , m_interval(interval)
         , m_timer(RunLoop::mainSingleton(), "ProcessMemoryAccount"_s, [this] {
             sample();
@@ -149,10 +150,11 @@ public:
         for (auto processID : m_provider())
             addProcessMemory(processID);
 
-        fprintf(file, "t=%.0f total_ws=%zu privWS=%zu commit=%zu procs=%u failed=%u detail=[%s]\n",
+        bool overCeiling = m_ceilingWorkingSetBytes && totalWorkingSet > m_ceilingWorkingSetBytes;
+        fprintf(file, "t=%.0f total_ws=%zu privWS=%zu commit=%zu procs=%u failed=%u over=%d ceiling_mb=%zu detail=[%s]\n",
             MonotonicTime::now().secondsSinceEpoch().milliseconds() / 1000.0,
             totalWorkingSet / (1024 * 1024), totalPrivateWorkingSet / (1024 * 1024),
-            totalCommit / (1024 * 1024), processCount, failureCount,
+            totalCommit / (1024 * 1024), processCount, failureCount, overCeiling ? 1 : 0, m_ceilingWorkingSetBytes / (1024 * 1024),
             reinterpret_cast<const char*>(detail.toString().utf8().data()));
         fclose(file);
     }
@@ -160,6 +162,7 @@ public:
 private:
     ProcessMemoryAccount::ProcessIdentityProvider m_provider;
     String m_logPath;
+    size_t m_ceilingWorkingSetBytes { 0 };
     Seconds m_interval;
     RunLoop::Timer m_timer;
 };
@@ -175,7 +178,11 @@ void ProcessMemoryAccount::startIfEnabled(ProcessIdentityProvider&& provider)
     if (path == "1"_s)
         path = "M:/logs/process-memory.txt"_s;
 
-    static Sampler* sampler = new Sampler(WTF::move(provider), WTF::move(path), 15_s);
+    size_t ceilingBytes = 0;
+    if (auto* limitSetting = getenv("WEBKIT_PROCESS_MEMORY_LIMIT_MB"))
+        ceilingBytes = static_cast<size_t>(atoi(limitSetting)) * 1024 * 1024;
+
+    static Sampler* sampler = new Sampler(WTF::move(provider), WTF::move(path), ceilingBytes, 15_s);
     UNUSED_PARAM(sampler);
 }
 

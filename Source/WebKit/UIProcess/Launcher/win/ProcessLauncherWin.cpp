@@ -29,6 +29,7 @@
 
 #include "Connection.h"
 #include "IPCUtilities.h"
+#include <cstdlib>
 #include <shlwapi.h>
 #include <wtf/RunLoop.h>
 #include <wtf/text/StringBuilder.h>
@@ -48,6 +49,35 @@ static LPCWSTR processName(ProcessLauncher::ProcessType processType)
 #endif
     }
     return L"WebKitWebProcess.exe";
+}
+
+static bool jobObjectContainmentEnabled()
+{
+    static bool enabled = getenv("WEBKIT_PROCESS_JOB");
+    return enabled;
+}
+
+// one job object for every auxiliary process, kill on close so the whole tree dies with the browser
+// even when a child misses its termination message, and with a handle list so only the pipe client
+// end is inherited instead of every inheritable handle in the ui process.
+static HANDLE auxiliaryProcessJobObject()
+{
+    static HANDLE job = [] {
+        HANDLE handle = ::CreateJobObjectW(nullptr, nullptr);
+        if (!handle) {
+            WTFLogAlways("ProcessLauncherWin: could not create the auxiliary job object");
+            return static_cast<HANDLE>(nullptr);
+        }
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION info { };
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if (!::SetInformationJobObject(handle, JobObjectExtendedLimitInformation, &info, sizeof(info))) {
+            WTFLogAlways("ProcessLauncherWin: could not configure the auxiliary job object");
+            ::CloseHandle(handle);
+            return static_cast<HANDLE>(nullptr);
+        }
+        return handle;
+    }();
+    return job;
 }
 
 void ProcessLauncher::launchProcess()
@@ -100,7 +130,38 @@ void ProcessLauncher::launchProcess()
     startupInfo.dwFlags = STARTF_USESHOWWINDOW;
     startupInfo.wShowWindow = SW_HIDE;
     PROCESS_INFORMATION processInformation { };
-    BOOL result = ::CreateProcess(0, commandLine.mutableSpan().data(), 0, 0, true, 0, 0, 0, &startupInfo, &processInformation);
+    BOOL result = FALSE;
+    bool contained = jobObjectContainmentEnabled() && auxiliaryProcessJobObject();
+    LPPROC_THREAD_ATTRIBUTE_LIST attributeList = nullptr;
+    STARTUPINFOEXW startupInfoEx { };
+    if (contained) {
+        SIZE_T attributeListSize = 0;
+        ::InitializeProcThreadAttributeList(nullptr, 1, 0, &attributeListSize);
+        attributeList = static_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(::HeapAlloc(::GetProcessHeap(), 0, attributeListSize));
+        if (attributeList && ::InitializeProcThreadAttributeList(attributeList, 1, 0, &attributeListSize)) {
+            HANDLE inheritHandles[] = { clientIdentifier };
+            if (!::UpdateProcThreadAttribute(attributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inheritHandles, sizeof(inheritHandles), nullptr, nullptr)) {
+                ::DeleteProcThreadAttributeList(attributeList);
+                ::HeapFree(::GetProcessHeap(), 0, attributeList);
+                attributeList = nullptr;
+            }
+        } else if (attributeList) {
+            ::HeapFree(::GetProcessHeap(), 0, attributeList);
+            attributeList = nullptr;
+        }
+        startupInfoEx.StartupInfo.cb = sizeof(startupInfoEx);
+        startupInfoEx.StartupInfo.dwFlags = STARTF_USESHOWWINDOW;
+        startupInfoEx.StartupInfo.wShowWindow = SW_HIDE;
+        startupInfoEx.lpAttributeList = attributeList;
+        DWORD flags = attributeList ? EXTENDED_STARTUPINFO_PRESENT : 0;
+        result = ::CreateProcess(0, commandLine.mutableSpan().data(), 0, 0, true, flags, 0, 0, attributeList ? &startupInfoEx.StartupInfo : &startupInfo, &processInformation);
+    } else
+        result = ::CreateProcess(0, commandLine.mutableSpan().data(), 0, 0, true, 0, 0, 0, &startupInfo, &processInformation);
+
+    if (attributeList) {
+        ::DeleteProcThreadAttributeList(attributeList);
+        ::HeapFree(::GetProcessHeap(), 0, attributeList);
+    }
 
     // We can now close the client identifier handle.
     ::CloseHandle(clientIdentifier);
@@ -108,6 +169,18 @@ void ProcessLauncher::launchProcess()
     if (!result) {
         // FIXME: What should we do here?
         ASSERT_NOT_REACHED();
+    }
+
+    if (contained) {
+        // fail closed, a child that could not be contained must not run free
+        if (!::AssignProcessToJobObject(auxiliaryProcessJobObject(), processInformation.hProcess)) {
+            WTFLogAlways("ProcessLauncherWin: could not assign the child to the job object, killing it");
+            ::TerminateProcess(processInformation.hProcess, 1);
+            ::CloseHandle(processInformation.hThread);
+            ::CloseHandle(processInformation.hProcess);
+            ::CloseHandle(clientIdentifier);
+            return;
+        }
     }
 
     // Don't leak the thread handle.

@@ -45,6 +45,7 @@ list(APPEND WebKit_SOURCES
     UIProcess/Inspector/win/WebInspectorUIProxyWin.cpp
 
     UIProcess/Launcher/win/ProcessLauncherWin.cpp
+    UIProcess/win/ProcessMemoryAccount.cpp
 
     UIProcess/WebsiteData/win/WebsiteDataStoreWin.cpp
 

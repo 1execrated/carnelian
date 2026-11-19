@@ -26,6 +26,7 @@
 
 #include "config.h"
 #include "WebProcessPool.h"
+#include "ProcessMemoryAccount.h"
 
 #include "WebMemoryPressureHandler.h"
 #include "WebProcessCreationParameters.h"
@@ -65,6 +66,23 @@ static void initializeRemoteInspectorServer(StringView address)
 void WebProcessPool::platformInitialize(NeedsGlobalStaticInitialization)
 {
     WebKit::installMemoryPressureHandler();
+
+    ProcessMemoryAccount::startIfEnabled([this]() -> Vector<ProcessID> {
+        Vector<ProcessID> processIDs;
+        for (auto& process : m_processes) {
+            if (auto processID = process->processID())
+                processIDs.append(processID);
+        }
+        if (auto* gpuProcess = this->gpuProcess()) {
+            if (auto processID = gpuProcess->processID())
+                processIDs.append(processID);
+        }
+        for (auto& networkProcess : NetworkProcessProxy::allNetworkProcesses()) {
+            if (auto processID = networkProcess->processID())
+                processIDs.append(processID);
+        }
+        return processIDs;
+    });
 
 #if ENABLE(REMOTE_INSPECTOR)
     if (const char* address = getenv("WEBKIT_INSPECTOR_SERVER"))

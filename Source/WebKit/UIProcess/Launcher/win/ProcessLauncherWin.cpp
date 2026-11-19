@@ -77,6 +77,26 @@ static HANDLE auxiliaryProcessJobObject()
             ::CloseHandle(handle);
             return static_cast<HANDLE>(nullptr);
         }
+
+        // tier 1 containment, renderers get no say over the session: no clipboard, no desktop, no system
+        // parameter or display setting changes, no global atoms. the web process still needs its own
+        // window station for gdi fonts, so the desktop restriction is deliberately left out.
+        // default on after the 10 minute mse gate and speedometer passed under them on 2026.11.18,
+        // WEBKIT_NO_PROCESS_JOB_UIRESTRICTIONS turns them back off for comparison.
+        if (!getenv("WEBKIT_NO_PROCESS_JOB_UIRESTRICTIONS")) {
+            JOBOBJECT_BASIC_UI_RESTRICTIONS uiRestrictions { };
+            uiRestrictions.UIRestrictionsClass = JOB_OBJECT_UILIMIT_READCLIPBOARD
+                | JOB_OBJECT_UILIMIT_WRITECLIPBOARD
+                | JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS
+                | JOB_OBJECT_UILIMIT_DISPLAYSETTINGS
+                | JOB_OBJECT_UILIMIT_GLOBALATOMS
+                | JOB_OBJECT_UILIMIT_EXITWINDOWS;
+            if (!::SetInformationJobObject(handle, JobObjectBasicUIRestrictions, &uiRestrictions, sizeof(uiRestrictions))) {
+                WTFLogAlways("ProcessLauncherWin: could not configure the job UI restrictions");
+                ::CloseHandle(handle);
+                return static_cast<HANDLE>(nullptr);
+            }
+        }
         return handle;
     }();
     return job;

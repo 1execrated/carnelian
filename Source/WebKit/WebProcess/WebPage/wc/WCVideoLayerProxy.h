@@ -19,6 +19,7 @@
 #if USE(GRAPHICS_LAYER_WC) && USE(GSTREAMER)
 
 #include <WebCore/WCMediaPlatformLayer.h>
+#include <atomic>
 
 namespace WebKit {
 
@@ -39,8 +40,12 @@ public:
     // a platform layer change ask the gpu process for a fresh one.
     Vector<uint64_t> takeContentBufferIdentifiers() final;
 
+    uint64_t ensureSharedTextureHandle(const WebCore::IntSize&) final;
+    uint64_t sharedTextureHandle() const final { return m_sharedTextureHandle; }
+
 private:
     uint64_t m_identifier { 0 };
+    mutable std::atomic<uint64_t> m_sharedTextureHandle { 0 };
     uint64_t m_lastIdentifier { 0 };
 };
 

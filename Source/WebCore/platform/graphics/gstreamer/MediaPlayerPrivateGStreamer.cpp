@@ -184,7 +184,7 @@ struct MediaPlayerPrivateGStreamer::WCVideoFrameBridge {
         format = DXGI_FORMAT_UNKNOWN;
     }
 
-    bool ensure(ID3D11Texture2D* source, const D3D11_TEXTURE2D_DESC& sourceDesc)
+    bool ensure(ID3D11Texture2D* source, const D3D11_TEXTURE2D_DESC& sourceDesc, WebCore::WCMediaPlatformLayer* proxy)
     {
         ID3D11Device* sourceDevice = nullptr;
         source->GetDevice(&sourceDevice);
@@ -205,6 +205,40 @@ struct MediaPlayerPrivateGStreamer::WCVideoFrameBridge {
         if (!context) {
             reset();
             return false;
+        }
+
+        // tier 2 seam, when the gpu process owns the shared texture the web process only opens the
+        // handle and copies into it, the direction that survives an integrity boundary.
+        if (getenv("WEBKIT_STAGE2_GPU_TEXTURE") && proxy) {
+            auto remoteHandle = proxy->sharedTextureHandle();
+            if (!remoteHandle) {
+                stage2BridgeLog("bridge waiting for the gpu owned texture\n");
+                reset();
+                return false;
+            }
+            ID3D11Texture2D* openedTexture = nullptr;
+            HRESULT openResult = device->OpenSharedResource(reinterpret_cast<HANDLE>(static_cast<uintptr_t>(remoteHandle)), __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&openedTexture));
+            if (FAILED(openResult) || !openedTexture) {
+                stage2BridgeLog("bridge OpenSharedResource of the gpu owned texture failed hr=0x%08lx\n", static_cast<unsigned long>(openResult));
+                reset();
+                return false;
+            }
+            IDXGIKeyedMutex* openedMutex = nullptr;
+            openedTexture->QueryInterface(__uuidof(IDXGIKeyedMutex), reinterpret_cast<void**>(&openedMutex));
+            if (!openedMutex) {
+                stage2BridgeLog("bridge gpu owned texture has no keyed mutex\n");
+                openedTexture->Release();
+                reset();
+                return false;
+            }
+            sharedTexture = openedTexture;
+            keyedMutex = openedMutex;
+            sharedHandle = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(remoteHandle));
+            width = sourceDesc.Width;
+            height = sourceDesc.Height;
+            format = sourceDesc.Format;
+            stage2BridgeLog("bridge opened the gpu owned texture handle=%llu %ux%u\n", static_cast<unsigned long long>(remoteHandle), width, height);
+            return true;
         }
 
         D3D11_TEXTURE2D_DESC desc = sourceDesc;
@@ -4688,7 +4722,16 @@ void MediaPlayerPrivateGStreamer::pushFrameToWCPlatformLayer(GRefPtr<GstSample>&
     uint32_t subresource = gst_d3d11_memory_get_subresource_index(d3dMemory);
     if (!m_wcFrameBridge)
         m_wcFrameBridge = makeUniqueWithoutFastMallocCheck<WCVideoFrameBridge>();
-    if (m_wcFrameBridge->ensure(source, desc) && m_wcFrameBridge->push(source, subresource)) {
+    if (getenv("WEBKIT_STAGE2_GPU_TEXTURE") && m_wcPlatformLayer && !m_wcGpuTextureRequested) {
+        m_wcGpuTextureRequested = true;
+        auto size = IntSize(desc.Width, desc.Height);
+        RunLoop::mainSingleton().dispatch([weakThis = ThreadSafeWeakPtr { *this }, size]() mutable {
+            RefPtr protectedThis = weakThis.get();
+            if (protectedThis && protectedThis->m_wcPlatformLayer)
+                protectedThis->m_wcPlatformLayer->ensureSharedTextureHandle(size);
+        });
+    }
+    if (m_wcFrameBridge->ensure(source, desc, m_wcPlatformLayer.get()) && m_wcFrameBridge->push(source, subresource)) {
         if (!m_wcBridgeFrameLogged) {
             m_wcBridgeFrameLogged = true;
             stage2BridgeLog("first shared frame %ux%u handle=%llu\n", desc.Width, desc.Height, static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(m_wcFrameBridge->sharedHandle)));
@@ -4705,8 +4748,11 @@ void MediaPlayerPrivateGStreamer::pushFrameToWCPlatformLayer(GRefPtr<GstSample>&
             RefPtr protectedThis = weakThis.get();
             if (!protectedThis)
                 return;
-            if (protectedThis->m_wcPlatformLayer)
+            if (protectedThis->m_wcPlatformLayer) {
+                if (getenv("WEBKIT_STAGE2_GPU_TEXTURE"))
+                    protectedThis->m_wcPlatformLayer->ensureSharedTextureHandle(size);
                 protectedThis->m_wcPlatformLayer->updateVideoFrame(handle, size, sequence);
+            }
             if (RefPtr player = protectedThis->m_player.get())
                 player->repaint();
         });

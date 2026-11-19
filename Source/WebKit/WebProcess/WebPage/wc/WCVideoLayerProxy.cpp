@@ -41,6 +41,23 @@ WCVideoLayerProxy::WCVideoLayerProxy()
     WTFLogAlways("WCVideoLayerProxy: gpu side layer ready, identifier %llu", static_cast<unsigned long long>(identifier));
 }
 
+uint64_t WCVideoLayerProxy::ensureSharedTextureHandle(const WebCore::IntSize& size)
+{
+    auto existing = m_sharedTextureHandle.load();
+    if (existing || !m_identifier)
+        return existing;
+    auto& connection = WebProcess::singleton().ensureGPUProcessConnection().connection();
+    auto sendResult = connection.sendSync(Messages::GPUConnectionToWebProcess::AcquireWCVideoLayerSharedTexture(m_identifier, size), { });
+    if (!sendResult.succeeded())
+        return 0;
+    auto [handle] = sendResult.reply();
+    if (handle) {
+        m_sharedTextureHandle = handle;
+        WTFLogAlways("WCVideoLayerProxy: gpu owned shared texture handle %llu", static_cast<unsigned long long>(handle));
+    }
+    return handle;
+}
+
 Vector<uint64_t> WCVideoLayerProxy::takeContentBufferIdentifiers()
 {
     // the first handoff uses the identifier from the create message, after the scene consumed it ask

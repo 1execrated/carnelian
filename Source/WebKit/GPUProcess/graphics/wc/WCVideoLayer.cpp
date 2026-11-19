@@ -69,6 +69,7 @@ static const std::array<GLfloat, 16> bt709YUVToRGBMatrix {
 };
 
 struct WCVideoLayer::Impl {
+    bool externalOwned { false };
     EGLDisplay display { EGL_NO_DISPLAY };
     EGLConfig config { nullptr };
     EGLSurface surfaces[2] { EGL_NO_SURFACE, EGL_NO_SURFACE };
@@ -365,6 +366,81 @@ bool WCVideoLayer::openExternalTexture()
     return true;
 }
 
+void* WCVideoLayer::createOwnedSharedTexture(const WebCore::IntSize& size)
+{
+    auto& impl = *m_impl;
+    if (!m_initialized) {
+        if (!ensureCompositorResources())
+            return nullptr;
+        m_initialized = true;
+    }
+    if (!impl.device)
+        return nullptr;
+    if (impl.externalTexture && impl.width == static_cast<uint32_t>(size.width()) && impl.height == static_cast<uint32_t>(size.height()))
+        return reinterpret_cast<void*>(static_cast<uintptr_t>(impl.pendingHandle));
+
+    D3D11_TEXTURE2D_DESC desc { };
+    desc.Width = static_cast<UINT>(size.width());
+    desc.Height = static_cast<UINT>(size.height());
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    desc.Format = DXGI_FORMAT_NV12;
+    desc.SampleDesc.Count = 1;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = 0;
+    desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
+    ID3D11Texture2D* texture = nullptr;
+    HRESULT hr = impl.device->CreateTexture2D(&desc, nullptr, &texture);
+    if (FAILED(hr) || !texture) {
+        externalSourceLog("gpu owned texture create failed hr=0x%08lx\n", static_cast<unsigned long>(hr));
+        return nullptr;
+    }
+    IDXGIResource* resource = nullptr;
+    HANDLE sharedHandle = nullptr;
+    hr = texture->QueryInterface(__uuidof(IDXGIResource), reinterpret_cast<void**>(&resource));
+    if (SUCCEEDED(hr) && resource) {
+        hr = resource->GetSharedHandle(&sharedHandle);
+        resource->Release();
+    }
+    if (FAILED(hr) || !sharedHandle) {
+        externalSourceLog("gpu owned texture GetSharedHandle failed hr=0x%08lx\n", static_cast<unsigned long>(hr));
+        texture->Release();
+        return nullptr;
+    }
+    IDXGIKeyedMutex* mutex = nullptr;
+    texture->QueryInterface(__uuidof(IDXGIKeyedMutex), reinterpret_cast<void**>(&mutex));
+
+    D3D11_TEXTURE2D_DESC twinDesc = desc;
+    twinDesc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    twinDesc.MiscFlags = 0;
+    ID3D11Texture2D* twin = nullptr;
+    hr = impl.device->CreateTexture2D(&twinDesc, nullptr, &twin);
+    if (FAILED(hr) || !twin) {
+        externalSourceLog("gpu owned twin create failed hr=0x%08lx\n", static_cast<unsigned long>(hr));
+        if (mutex)
+            mutex->Release();
+        texture->Release();
+        return nullptr;
+    }
+    if (impl.twin)
+        impl.twin->Release();
+    if (impl.externalTexture)
+        impl.externalTexture->Release();
+    if (impl.externalMutex)
+        impl.externalMutex->Release();
+    impl.twin = twin;
+    impl.externalTexture = texture;
+    impl.externalMutex = mutex;
+    impl.externalOwned = true;
+    impl.width = desc.Width;
+    impl.height = desc.Height;
+    impl.externalMode = true;
+    impl.pendingHandle = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(sharedHandle));
+    externalSourceLog("gpu owned shared texture %ux%u handle=%llu mutex=%d\n", impl.width, impl.height,
+        static_cast<unsigned long long>(impl.pendingHandle), mutex ? 1 : 0);
+    return sharedHandle;
+}
+
 void WCVideoLayer::destroySyntheticSource()
 {
     auto& impl = *m_impl;
@@ -484,7 +560,7 @@ void WCVideoLayer::paintToTextureMapper(WebCore::TextureMapper& textureMapper, c
             }
             return;
         }
-        if (!impl.externalTexture && !openExternalTexture()) {
+        if (!impl.externalTexture && !impl.externalOwned && !openExternalTexture()) {
             m_failed = true;
             return;
         }

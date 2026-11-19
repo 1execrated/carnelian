@@ -29,6 +29,11 @@ namespace WebCore {
 class WCMediaPlatformLayer : public WCPlatformLayer {
 public:
     virtual void updateVideoFrame(uint64_t sharedHandle, const IntSize&, uint32_t sequence) = 0;
+
+    // tier 2 seam, when the gpu process owns the shared texture it creates it and the web process only
+    // opens the handle, which is the direction that survives an integrity boundary (see integrityprobe).
+    virtual uint64_t ensureSharedTextureHandle(const IntSize&) { return 0; }
+    virtual uint64_t sharedTextureHandle() const { return 0; }
 };
 
 } // namespace WebCore

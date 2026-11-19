@@ -27,7 +27,9 @@
 #include "AuxiliaryProcessMain.h"
 
 #include <JavaScriptCore/ExecutableAllocator.h>
+#include <cstdlib>
 #include <cstring>
+#include <windows.h>
 #include <wtf/text/StringToIntegerConversion.h>
 #include <wtf/win/WTFCRTDebug.h>
 
@@ -38,6 +40,15 @@ AuxiliaryProcessMainCommon::AuxiliaryProcessMainCommon() = default;
 void AuxiliaryProcess::platformInitialize(const AuxiliaryProcessInitializationParameters&)
 {
     WTF::disableCRTDebugAssertDialog();
+
+    // fail closed, with containment requested a child that is not in any job object must not run free
+    if (getenv("WEBKIT_PROCESS_JOB")) {
+        BOOL inJob = FALSE;
+        if (!::IsProcessInJob(::GetCurrentProcess(), nullptr, &inJob) || !inJob) {
+            WTFLogAlways("AuxiliaryProcessMainWin: not running inside a job object, exiting");
+            ::ExitProcess(1);
+        }
+    }
 }
 
 bool AuxiliaryProcessMainCommon::parseCommandLine(int argc, char** argv)

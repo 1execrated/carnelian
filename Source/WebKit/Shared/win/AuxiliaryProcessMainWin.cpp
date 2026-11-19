@@ -37,9 +37,32 @@ namespace WebKit {
 
 AuxiliaryProcessMainCommon::AuxiliaryProcessMainCommon() = default;
 
+static LONG WINAPI childCrashDumpFilter(EXCEPTION_POINTERS*)
+{
+    auto* dumpPath = getenv("WEBKIT_CHILD_CRASH_DUMP");
+    if (!dumpPath || !*dumpPath)
+        return EXCEPTION_EXECUTE_HANDLER;
+    using MiniDumpWriteDumpFn = BOOL(WINAPI*)(HANDLE, DWORD, HANDLE, int, void*, void*, void*);
+    HMODULE dbghelp = ::LoadLibraryW(L"dbghelp.dll");
+    auto writeDump = dbghelp ? reinterpret_cast<MiniDumpWriteDumpFn>(::GetProcAddress(dbghelp, "MiniDumpWriteDump")) : nullptr;
+    if (writeDump) {
+        char filePath[512];
+        wsprintfA(filePath, "%s.%lu.dmp", dumpPath, static_cast<unsigned long>(::GetCurrentProcessId()));
+        HANDLE file = ::CreateFileA(filePath, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file != INVALID_HANDLE_VALUE) {
+            writeDump(::GetCurrentProcess(), ::GetCurrentProcessId(), file, 2 /* MiniDumpWithFullMemory */, nullptr, nullptr, nullptr);
+            ::CloseHandle(file);
+        }
+    }
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+
 void AuxiliaryProcess::platformInitialize(const AuxiliaryProcessInitializationParameters&)
 {
     WTF::disableCRTDebugAssertDialog();
+
+    if (getenv("WEBKIT_CHILD_CRASH_DUMP"))
+        ::SetUnhandledExceptionFilter(childCrashDumpFilter);
 
     // fail closed, with containment requested a child that is not in any job object must not run free
     if (!getenv("WEBKIT_NO_PROCESS_JOB")) {

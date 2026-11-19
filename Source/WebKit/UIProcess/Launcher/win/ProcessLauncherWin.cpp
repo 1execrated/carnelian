@@ -32,6 +32,7 @@
 #include <array>
 #include <cstdlib>
 #include <shlwapi.h>
+#include <dbghelp.h>
 #include <sddl.h>
 #include <userenv.h>
 #include <wtf/RunLoop.h>
@@ -147,6 +148,39 @@ static void webProcessCapabilities(std::array<SID_AND_ATTRIBUTES, 2>& capabiliti
     ::ConvertStringSidToSidW(L"S-1-15-3-2", &capabilitySids[1]);
     for (size_t i = 0; i < capabilities.size(); i++)
         capabilities[i] = { capabilitySids[i], SE_GROUP_ENABLED };
+}
+
+// when a child crashes and WEBKIT_APPCRASH_DUMP points at a path, write a minidump from a watcher
+// thread so the crash can be walked offline. dbghelp is resolved lazily, no new library on the link line.
+static void installCrashDumpWatcher(HANDLE process, DWORD processID)
+{
+    auto* dumpPath = getenv("WEBKIT_APPCRASH_DUMP");
+    if (!dumpPath || !*dumpPath)
+        return;
+    HANDLE processCopy = nullptr;
+    if (!::DuplicateHandle(::GetCurrentProcess(), process, ::GetCurrentProcess(), &processCopy, PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | SYNCHRONIZE, FALSE, 0))
+        return;
+    Thread::create("WebKit crash dump watcher"_s, [processCopy, processID, dumpPath = String::fromUTF8(dumpPath)] {
+        ::WaitForSingleObject(processCopy, INFINITE);
+        DWORD exitCode = 0;
+        ::GetExitCodeProcess(processCopy, &exitCode);
+        if (exitCode) {
+            using MiniDumpWriteDumpFn = BOOL(WINAPI*)(HANDLE, DWORD, HANDLE, MINIDUMP_TYPE, void*, void*, void*);
+            HMODULE dbghelp = ::LoadLibraryW(L"dbghelp.dll");
+            auto writeDump = dbghelp ? reinterpret_cast<MiniDumpWriteDumpFn>(::GetProcAddress(dbghelp, "MiniDumpWriteDump")) : nullptr;
+            if (writeDump) {
+                auto path = dumpPath.utf8();
+                HANDLE file = ::CreateFileA(reinterpret_cast<const char*>(path.data()), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                if (file != INVALID_HANDLE_VALUE) {
+                    MINIDUMP_TYPE type = static_cast<MINIDUMP_TYPE>(MiniDumpWithFullMemory | MiniDumpWithHandleData | MiniDumpWithThreadInfo | MiniDumpWithUnloadedModules);
+                    BOOL ok = writeDump(::GetCurrentProcess(), processID, file, type, nullptr, nullptr, nullptr);
+                    ::CloseHandle(file);
+                    WTFLogAlways("ProcessLauncherWin: wrote the crash dump %s ok=%d exit=0x%08lx", reinterpret_cast<const char*>(path.data()), ok ? 1 : 0, static_cast<unsigned long>(exitCode));
+                }
+            }
+        }
+        ::CloseHandle(processCopy);
+    });
 }
 
 void ProcessLauncher::launchProcess()

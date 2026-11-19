@@ -474,6 +474,7 @@ protected:
     bool m_wcBridgeFrameLogged { false };
     unsigned m_wcBridgePushCount { 0 };
     unsigned m_wcBridgeCalls { 0 };
+    bool m_wcGpuTextureRequested { false };
 #endif
 
     mutable IntSize m_videoSizeFromCaps;

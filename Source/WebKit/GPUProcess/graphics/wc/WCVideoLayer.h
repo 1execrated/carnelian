@@ -48,6 +48,9 @@ public:
     // the real frame source, a keyed mutex shared texture from the web process player.
     void setExternalTexture(uint64_t sharedHandle, const WebCore::IntSize&, uint32_t sequence);
 
+    // tier 2 seam, the gpu process allocates the shared texture and the web process opens the handle.
+    void* createOwnedSharedTexture(const WebCore::IntSize&);
+
     bool failed() const { return m_failed; }
     unsigned copyCount() const { return m_copyCount; }
     unsigned bindCount() const { return m_bindCount; }

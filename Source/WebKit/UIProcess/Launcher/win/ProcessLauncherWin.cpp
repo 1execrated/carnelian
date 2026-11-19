@@ -247,6 +247,12 @@ void ProcessLauncher::launchProcess()
         securityCapabilities.CapabilityCount = static_cast<DWORD>(capabilities.size());
     }
 
+    HANDLE childStandardError = INVALID_HANDLE_VALUE;
+    if (appContainer) {
+        auto* logPath = getenv("WEBKIT_APPCRASH_LOG");
+        if (logPath && *logPath)
+            childStandardError = ::CreateFileA(logPath, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    }
     unsigned attributeCount = (contained ? 1u : 0u) + (appContainer ? 1u : 0u);
     LPPROC_THREAD_ATTRIBUTE_LIST attributeList = nullptr;
     STARTUPINFOEXW startupInfoEx { };
@@ -257,9 +263,13 @@ void ProcessLauncher::launchProcess()
         attributeList = static_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(::HeapAlloc(::GetProcessHeap(), 0, attributeListSize));
         if (attributeList && ::InitializeProcThreadAttributeList(attributeList, attributeCount, 0, &attributeListSize)) {
             bool ok = true;
-            if (contained) {
-                HANDLE inheritHandles[] = { clientIdentifier };
-                ok = ok && ::UpdateProcThreadAttribute(attributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inheritHandles, sizeof(inheritHandles), nullptr, nullptr);
+            if (contained || appContainer) {
+                HANDLE inheritHandles[3] = { clientIdentifier, nullptr, nullptr };
+                unsigned handleCount = 1;
+                if (childStandardError != INVALID_HANDLE_VALUE) {
+                    inheritHandles[handleCount++] = childStandardError;
+                }
+                ok = ok && ::UpdateProcThreadAttribute(attributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inheritHandles, handleCount * sizeof(HANDLE), nullptr, nullptr);
             }
             if (ok && appContainer)
                 ok = ok && ::UpdateProcThreadAttribute(attributeList, 0, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, &securityCapabilities, sizeof(securityCapabilities), nullptr, nullptr);
@@ -278,6 +288,12 @@ void ProcessLauncher::launchProcess()
     if (attributeList) {
         startupInfoEx.StartupInfo.cb = sizeof(startupInfoEx);
         startupInfoEx.StartupInfo.dwFlags = STARTF_USESHOWWINDOW;
+        if (childStandardError != INVALID_HANDLE_VALUE) {
+            startupInfoEx.StartupInfo.dwFlags |= STARTF_USESTDHANDLES;
+            startupInfoEx.StartupInfo.hStdError = childStandardError;
+            startupInfoEx.StartupInfo.hStdOutput = childStandardError;
+            startupInfoEx.StartupInfo.hStdInput = nullptr;
+        }
         startupInfoEx.StartupInfo.wShowWindow = SW_HIDE;
         startupInfoEx.lpAttributeList = attributeList;
         result = ::CreateProcess(0, commandLine.mutableSpan().data(), 0, 0, true, flags, 0, 0, &startupInfoEx.StartupInfo, &processInformation);
@@ -285,6 +301,9 @@ void ProcessLauncher::launchProcess()
         ::HeapFree(::GetProcessHeap(), 0, attributeList);
     } else
         result = ::CreateProcess(0, commandLine.mutableSpan().data(), 0, 0, true, 0, 0, 0, &startupInfo, &processInformation);
+
+    if (childStandardError != INVALID_HANDLE_VALUE)
+        ::CloseHandle(childStandardError);
 
     for (auto sid : capabilitySids) {
         if (sid)

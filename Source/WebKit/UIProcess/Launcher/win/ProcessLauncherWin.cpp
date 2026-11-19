@@ -29,8 +29,11 @@
 
 #include "Connection.h"
 #include "IPCUtilities.h"
+#include <array>
 #include <cstdlib>
 #include <shlwapi.h>
+#include <sddl.h>
+#include <userenv.h>
 #include <wtf/RunLoop.h>
 #include <wtf/text/StringBuilder.h>
 
@@ -102,6 +105,50 @@ static HANDLE auxiliaryProcessJobObject()
     return job;
 }
 
+static bool webProcessAppContainerEnabled()
+{
+    static bool enabled = getenv("WEBKIT_PROCESS_APPCONTAINER");
+    return enabled;
+}
+
+// the appcontainer profile sid for the web content process, created on first use. the profile name is
+// stable so the acl grants the test harness adds stay valid across runs. userenv is not on the webkit
+// link line, so the two apis are resolved lazily instead of pulling a new library in for one seam.
+static PSID webProcessAppContainerSid()
+{
+    static PSID sid = []() -> PSID {
+        HMODULE userenvModule = ::LoadLibraryW(L"userenv.dll");
+        if (!userenvModule)
+            return nullptr;
+        using CreateProfileFn = HRESULT(WINAPI*)(PCWSTR, PCWSTR, PCWSTR, PSID_AND_ATTRIBUTES, DWORD, PSID*);
+        using DeriveSidFn = HRESULT(WINAPI*)(PCWSTR, PSID*);
+        auto createProfile = reinterpret_cast<CreateProfileFn>(::GetProcAddress(userenvModule, "CreateAppContainerProfile"));
+        auto deriveSid = reinterpret_cast<DeriveSidFn>(::GetProcAddress(userenvModule, "DeriveAppContainerSidFromAppContainerName"));
+        if (!createProfile || !deriveSid)
+            return nullptr;
+        PSID result = nullptr;
+        HRESULT hr = createProfile(L"carnelian-webcontent", L"carnelian web content", L"carnelian web content process", nullptr, 0, &result);
+        if (FAILED(hr)) {
+            if (hr != HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS))
+                return nullptr;
+            if (FAILED(deriveSid(L"carnelian-webcontent", &result)))
+                return nullptr;
+        }
+        return result;
+    }();
+    return sid;
+}
+
+// the minimum capabilities a web content process needs to do its job from inside an appcontainer,
+// network access for pages and local networking for loopback development pages.
+static void webProcessCapabilities(std::array<SID_AND_ATTRIBUTES, 2>& capabilities, std::array<PSID, 2>& capabilitySids)
+{
+    ::ConvertStringSidToSidW(L"S-1-15-3-1", &capabilitySids[0]);
+    ::ConvertStringSidToSidW(L"S-1-15-3-2", &capabilitySids[1]);
+    for (size_t i = 0; i < capabilities.size(); i++)
+        capabilities[i] = { capabilitySids[i], SE_GROUP_ENABLED };
+}
+
 void ProcessLauncher::launchProcess()
 {
     // First, create the server and client identifiers.
@@ -154,35 +201,60 @@ void ProcessLauncher::launchProcess()
     PROCESS_INFORMATION processInformation { };
     BOOL result = FALSE;
     bool contained = jobObjectContainmentEnabled() && auxiliaryProcessJobObject();
+    bool appContainer = webProcessAppContainerEnabled() && m_launchOptions.processType == ProcessType::Web && webProcessAppContainerSid();
+
+    std::array<PSID, 2> capabilitySids { };
+    std::array<SID_AND_ATTRIBUTES, 2> capabilities { };
+    SECURITY_CAPABILITIES securityCapabilities { };
+    if (appContainer) {
+        webProcessCapabilities(capabilities, capabilitySids);
+        securityCapabilities.AppContainerSid = webProcessAppContainerSid();
+        securityCapabilities.Capabilities = capabilities.data();
+        securityCapabilities.CapabilityCount = static_cast<DWORD>(capabilities.size());
+    }
+
+    unsigned attributeCount = (contained ? 1u : 0u) + (appContainer ? 1u : 0u);
     LPPROC_THREAD_ATTRIBUTE_LIST attributeList = nullptr;
     STARTUPINFOEXW startupInfoEx { };
-    if (contained) {
+    DWORD flags = 0;
+    if (attributeCount) {
         SIZE_T attributeListSize = 0;
-        ::InitializeProcThreadAttributeList(nullptr, 1, 0, &attributeListSize);
+        ::InitializeProcThreadAttributeList(nullptr, attributeCount, 0, &attributeListSize);
         attributeList = static_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(::HeapAlloc(::GetProcessHeap(), 0, attributeListSize));
-        if (attributeList && ::InitializeProcThreadAttributeList(attributeList, 1, 0, &attributeListSize)) {
-            HANDLE inheritHandles[] = { clientIdentifier };
-            if (!::UpdateProcThreadAttribute(attributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inheritHandles, sizeof(inheritHandles), nullptr, nullptr)) {
+        if (attributeList && ::InitializeProcThreadAttributeList(attributeList, attributeCount, 0, &attributeListSize)) {
+            bool ok = true;
+            if (contained) {
+                HANDLE inheritHandles[] = { clientIdentifier };
+                ok = ok && ::UpdateProcThreadAttribute(attributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inheritHandles, sizeof(inheritHandles), nullptr, nullptr);
+            }
+            if (ok && appContainer)
+                ok = ok && ::UpdateProcThreadAttribute(attributeList, 0, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, &securityCapabilities, sizeof(securityCapabilities), nullptr, nullptr);
+            if (!ok) {
                 ::DeleteProcThreadAttributeList(attributeList);
                 ::HeapFree(::GetProcessHeap(), 0, attributeList);
                 attributeList = nullptr;
-            }
+            } else
+                flags = EXTENDED_STARTUPINFO_PRESENT;
         } else if (attributeList) {
             ::HeapFree(::GetProcessHeap(), 0, attributeList);
             attributeList = nullptr;
         }
+    }
+
+    if (attributeList) {
         startupInfoEx.StartupInfo.cb = sizeof(startupInfoEx);
         startupInfoEx.StartupInfo.dwFlags = STARTF_USESHOWWINDOW;
         startupInfoEx.StartupInfo.wShowWindow = SW_HIDE;
         startupInfoEx.lpAttributeList = attributeList;
-        DWORD flags = attributeList ? EXTENDED_STARTUPINFO_PRESENT : 0;
-        result = ::CreateProcess(0, commandLine.mutableSpan().data(), 0, 0, true, flags, 0, 0, attributeList ? &startupInfoEx.StartupInfo : &startupInfo, &processInformation);
+        result = ::CreateProcess(0, commandLine.mutableSpan().data(), 0, 0, true, flags, 0, 0, &startupInfoEx.StartupInfo, &processInformation);
+        ::DeleteProcThreadAttributeList(attributeList);
+        ::HeapFree(::GetProcessHeap(), 0, attributeList);
     } else
         result = ::CreateProcess(0, commandLine.mutableSpan().data(), 0, 0, true, 0, 0, 0, &startupInfo, &processInformation);
 
-    if (attributeList) {
-        ::DeleteProcThreadAttributeList(attributeList);
-        ::HeapFree(::GetProcessHeap(), 0, attributeList);
+    for (auto sid : capabilitySids) {
+        if (sid)
+            ::LocalFree(sid);
     }
 
     // We can now close the client identifier handle.

@@ -66,44 +66,49 @@ static bool jobObjectContainmentEnabled()
 // one job object for every auxiliary process, kill on close so the whole tree dies with the browser
 // even when a child misses its termination message, and with a handle list so only the pipe client
 // end is inherited instead of every inheritable handle in the ui process.
-static HANDLE auxiliaryProcessJobObject()
+static HANDLE createAuxiliaryJobObject(bool withUIRestrictions)
 {
-    static HANDLE job = [] {
-        HANDLE handle = ::CreateJobObjectW(nullptr, nullptr);
-        if (!handle) {
-            WTFLogAlways("ProcessLauncherWin: could not create the auxiliary job object");
-            return static_cast<HANDLE>(nullptr);
-        }
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION info { };
-        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        if (!::SetInformationJobObject(handle, JobObjectExtendedLimitInformation, &info, sizeof(info))) {
-            WTFLogAlways("ProcessLauncherWin: could not configure the auxiliary job object");
+    HANDLE handle = ::CreateJobObjectW(nullptr, nullptr);
+    if (!handle) {
+        WTFLogAlways("ProcessLauncherWin: could not create an auxiliary job object");
+        return static_cast<HANDLE>(nullptr);
+    }
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION info { };
+    info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (!::SetInformationJobObject(handle, JobObjectExtendedLimitInformation, &info, sizeof(info))) {
+        WTFLogAlways("ProcessLauncherWin: could not configure an auxiliary job object");
+        ::CloseHandle(handle);
+        return static_cast<HANDLE>(nullptr);
+    }
+    // tier 1 containment, renderers get no say over the session: no clipboard, no system parameter or
+    // display setting changes, no global atoms. the web process still needs its own window station for
+    // gdi fonts, so the desktop restriction is deliberately left out.
+    if (withUIRestrictions) {
+        JOBOBJECT_BASIC_UI_RESTRICTIONS uiRestrictions { };
+        uiRestrictions.UIRestrictionsClass = JOB_OBJECT_UILIMIT_READCLIPBOARD
+            | JOB_OBJECT_UILIMIT_WRITECLIPBOARD
+            | JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS
+            | JOB_OBJECT_UILIMIT_DISPLAYSETTINGS
+            | JOB_OBJECT_UILIMIT_GLOBALATOMS
+            | JOB_OBJECT_UILIMIT_EXITWINDOWS;
+        if (!::SetInformationJobObject(handle, JobObjectBasicUIRestrictions, &uiRestrictions, sizeof(uiRestrictions))) {
+            WTFLogAlways("ProcessLauncherWin: could not configure the job UI restrictions");
             ::CloseHandle(handle);
             return static_cast<HANDLE>(nullptr);
         }
+    }
+    return handle;
+}
 
-        // tier 1 containment, renderers get no say over the session: no clipboard, no desktop, no system
-        // parameter or display setting changes, no global atoms. the web process still needs its own
-        // window station for gdi fonts, so the desktop restriction is deliberately left out.
-        // default on after the 10 minute mse gate and speedometer passed under them on 2026.11.18,
-        // WEBKIT_NO_PROCESS_JOB_UIRESTRICTIONS turns them back off for comparison.
-        if (!getenv("WEBKIT_NO_PROCESS_JOB_UIRESTRICTIONS")) {
-            JOBOBJECT_BASIC_UI_RESTRICTIONS uiRestrictions { };
-            uiRestrictions.UIRestrictionsClass = JOB_OBJECT_UILIMIT_READCLIPBOARD
-                | JOB_OBJECT_UILIMIT_WRITECLIPBOARD
-                | JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS
-                | JOB_OBJECT_UILIMIT_DISPLAYSETTINGS
-                | JOB_OBJECT_UILIMIT_GLOBALATOMS
-                | JOB_OBJECT_UILIMIT_EXITWINDOWS;
-            if (!::SetInformationJobObject(handle, JobObjectBasicUIRestrictions, &uiRestrictions, sizeof(uiRestrictions))) {
-                WTFLogAlways("ProcessLauncherWin: could not configure the job UI restrictions");
-                ::CloseHandle(handle);
-                return static_cast<HANDLE>(nullptr);
-            }
-        }
-        return handle;
-    }();
-    return job;
+// the gpu process owns the compositor and its d3d11 swap chain, and the ui restrictions measured a
+// reproducible media pipeline freeze when applied to it (20 minute soak test, 2026.11.18). renderers
+// and the network process keep them, the gpu process keeps only the job containment and handle list.
+// WEBKIT_NO_PROCESS_JOB_UIRESTRICTIONS drops them everywhere for comparison.
+static HANDLE auxiliaryProcessJobObject(bool isGPUProcess)
+{
+    static HANDLE restrictedJob = createAuxiliaryJobObject(!getenv("WEBKIT_NO_PROCESS_JOB_UIRESTRICTIONS"));
+    static HANDLE unrestrictedJob = createAuxiliaryJobObject(false);
+    return isGPUProcess ? unrestrictedJob : restrictedJob;
 }
 
 static bool webProcessAppContainerEnabled()
@@ -234,7 +239,8 @@ void ProcessLauncher::launchProcess()
     startupInfo.wShowWindow = SW_HIDE;
     PROCESS_INFORMATION processInformation { };
     BOOL result = FALSE;
-    bool contained = jobObjectContainmentEnabled() && auxiliaryProcessJobObject();
+    bool isGPUProcess = m_launchOptions.processType == ProcessType::GPU;
+    bool contained = jobObjectContainmentEnabled() && auxiliaryProcessJobObject(isGPUProcess);
     bool appContainer = webProcessAppContainerEnabled() && m_launchOptions.processType == ProcessType::Web && webProcessAppContainerSid();
 
     std::array<PSID, 2> capabilitySids { };
@@ -320,7 +326,7 @@ void ProcessLauncher::launchProcess()
 
     if (contained) {
         // fail closed, a child that could not be contained must not run free
-        if (!::AssignProcessToJobObject(auxiliaryProcessJobObject(), processInformation.hProcess)) {
+        if (!::AssignProcessToJobObject(auxiliaryProcessJobObject(isGPUProcess), processInformation.hProcess)) {
             WTFLogAlways("ProcessLauncherWin: could not assign the child to the job object, killing it");
             ::TerminateProcess(processInformation.hProcess, 1);
             ::CloseHandle(processInformation.hThread);

@@ -89,6 +89,8 @@ private:
     std::atomic<bool> m_presentTickRunning { false };
     std::atomic<bool> m_presentPending { false };
     std::atomic<bool> m_presentPaintInFlight { false };
+    std::atomic<unsigned> m_paintCompletionCount { 0 };
+    std::atomic<unsigned> m_presentTickStalls { 0 };
     void* m_presentTickEvent { nullptr };
     RefPtr<WTF::Thread> m_presentTickThread;
     bool m_hasFrameState { false };

@@ -210,11 +210,33 @@ void WCScene::startPresentTick()
                     continue;
                 if (m_presentPaintInFlight.exchange(true)) {
                     m_presentPending = true;
+                    if (m_presentTickEvent)
+                        SetEvent(static_cast<HANDLE>(m_presentTickEvent));
                     continue;
                 }
                 remoteGraphicsStreamWorkQueue().dispatch([this] {
                     repaintLastFrame();
                 });
+                // a paint that does not complete quickly means the desktop stopped consuming our presents.
+                // park the tick instead of piling paints behind a blocked swap, and fall back to the per
+                // frame damage path the pre tick build used. waking on the event matters, waiting out the
+                // budget on the tick thread was the 105 ms present interval seen in tick-intervals.txt, so
+                // completion is published by the parking path and teardown sets the event as well.
+                if (WaitForSingleObject(static_cast<HANDLE>(m_presentTickEvent), 100) == WAIT_TIMEOUT && m_presentTickRunning.load()) {
+                    if (++m_presentTickStalls >= 3) {
+                        m_presentTickTest = false;
+                        m_presentTickRunning = false;
+                        if (FILE* file = fopen("M:/logs/scene-repaints.txt", "a")) {
+                            fprintf(file, "present tick parked after %u stalled paints\n", m_presentTickStalls.load());
+                            fclose(file);
+                        }
+                        remoteGraphicsStreamWorkQueue().dispatch([this] {
+                            repaintLastFrame();
+                        });
+                        break;
+                    }
+                } else
+                    m_presentTickStalls = 0;
             }
         }, ThreadType::Graphics, Thread::QOS::UserInteractive);
     }
@@ -289,6 +311,9 @@ void WCScene::repaintLastFrame()
     auto swapStart = MonotonicTime::now();
     m_context->swapBuffers();
     auto swapTime = (MonotonicTime::now() - swapStart).milliseconds();
+    m_paintCompletionCount++;
+    if (m_presentTickEvent)
+        SetEvent(static_cast<HANDLE>(m_presentTickEvent));
     if (m_frameHistogramTest) {
         static Vector<double> samples, paints, swaps;
         samples.append((MonotonicTime::now() - frameStart).milliseconds());

@@ -808,6 +808,8 @@ bool MediaPlayerPrivateGStreamer::doSeek(const SeekTarget& target, float rate, b
         flag = GST_SEEK_FLAG_FLUSH;
     }
     auto seekFlags = static_cast<GstSeekFlags>(flag | GST_SEEK_FLAG_ACCURATE);
+    seekLog("doSeek target=%.3f rate=%.2f segment=%d seekFlag=%s\n", startTime.toDouble(), rate, isSegment ? 1 : 0,
+        (flag & GST_SEEK_FLAG_SEGMENT) ? "segment" : "flush");
 
     // Seeking towards the end is not well supported in oggdemux, sometimes it receives EOS
     // while trying to retrieve a chain and thus disables seeking in push mode.
@@ -2423,6 +2425,7 @@ void MediaPlayerPrivateGStreamer::handleMessage(GstMessage* message)
     bool messageSourceIsPlaybin = GST_MESSAGE_SRC(message) == reinterpret_cast<GstObject*>(m_pipeline.get());
 
     GST_LOG_OBJECT(pipeline(), "Message %s received from element %s", GST_MESSAGE_TYPE_NAME(message), GST_MESSAGE_SRC_NAME(message));
+    seekLog("bus %s from %s\n", GST_MESSAGE_TYPE_NAME(message), GST_MESSAGE_SRC_NAME(message));
     switch (GST_MESSAGE_TYPE(message)) {
     case GST_MESSAGE_ERROR: {
         gst_message_parse_error(message, &err.outPtr(), nullptr);
@@ -3189,6 +3192,7 @@ void MediaPlayerPrivateGStreamer::purgeOldDownloadFiles(const String& downloadFi
 void MediaPlayerPrivateGStreamer::finishSeek()
 {
     GST_DEBUG_OBJECT(pipeline(), "[Seek] seeked to %s", toString(m_seekTarget.time).utf8());
+    seekLog("finishSeek at=%.3f endReached=%d\n", m_seekTarget.time.toDouble(), m_isEndReached ? 1 : 0);
 #if ENABLE(MEDIA_TELEMETRY)
     MediaTelemetryReport::singleton().reportPlaybackState(MediaTelemetryReport::AVPipelineState::SeekDone,
         toString(m_seekTarget.time));
@@ -3609,6 +3613,7 @@ void MediaPlayerPrivateGStreamer::didEnd()
 
     invalidateCachedPosition();
     GST_INFO_OBJECT(pipeline(), "Playback ended");
+    seekLog("didEnd seeking=%d\n", m_isSeeking ? 1 : 0);
     m_isEndReached = true;
     recalculateDurationIfNeeded();
 
@@ -4394,6 +4399,19 @@ bool MediaPlayerPrivateGStreamer::isSeamlessSeekingEnabled() const
     }
 
     return player->isLooping() && m_isSegmentSeekAllowed;
+}
+
+void MediaPlayerPrivateGStreamer::seekLog(const char* format, ...)
+{
+    if (!getenv("WEBKIT_SEEKLOG"))
+        return;
+    va_list args;
+    va_start(args, format);
+    if (FILE* file = fopen("M:/logs/seek-log.txt", "a")) {
+        vfprintf(file, format, args);
+        fclose(file);
+    }
+    va_end(args);
 }
 
 void MediaPlayerPrivateGStreamer::triggerRepaint(GRefPtr<GstSample>&& sample)

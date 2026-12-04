@@ -3241,13 +3241,16 @@ void MediaPlayerPrivateGStreamer::purgeOldDownloadFiles(const String& downloadFi
 void MediaPlayerPrivateGStreamer::finishSeek()
 {
     GST_DEBUG_OBJECT(pipeline(), "[Seek] seeked to %s", toString(m_seekTarget.time).utf8());
-    seekLog("finishSeek at=%.3f endReached=%d\n", m_seekTarget.time.toDouble(), m_isEndReached ? 1 : 0);
 #if ENABLE(MEDIA_TELEMETRY)
     MediaTelemetryReport::singleton().reportPlaybackState(MediaTelemetryReport::AVPipelineState::SeekDone,
         toString(m_seekTarget.time));
 #endif
     m_isSeeking = false;
     invalidateCachedPosition();
+    seekLog("finishSeek overlap=%d overlapTime=%.3f target=%.3f promiseHeld=%d\n",
+        m_timeOfOverlappingSeek.isValid() && m_timeOfOverlappingSeek != m_seekTarget.time ? 1 : 0,
+        m_timeOfOverlappingSeek.isValid() ? m_timeOfOverlappingSeek.toDouble() : -1.0,
+        m_seekTarget.time.toDouble(), m_seekPromise ? 1 : 0);
     if (m_timeOfOverlappingSeek != m_seekTarget.time && m_timeOfOverlappingSeek.isValid()) {
         if (!prepareSeek(SeekTarget { m_timeOfOverlappingSeek })) {
             if (auto seekPromise = std::exchange(m_seekPromise, std::nullopt))

@@ -539,6 +539,7 @@ void WCVideoLayer::paintToTextureMapper(WebCore::TextureMapper& textureMapper, c
     if (!m_initialized) {
         if (!ensureCompositorResources()) {
             m_failed = true;
+            externalSourceLog("LATCHED m_failed at ensureCompositorResources copies=%u binds=%u\n", m_copyCount, m_bindCount);
             return;
         }
         m_initialized = true;
@@ -580,6 +581,7 @@ void WCVideoLayer::paintToTextureMapper(WebCore::TextureMapper& textureMapper, c
             auto d = MonotonicTime::now();
             if (!bindPlanes()) {
                 m_failed = true;
+                externalSourceLog("LATCHED m_failed after bindPlanes paint=%u copies=%u binds=%u\n", impl.externalPaintCount, m_copyCount, m_bindCount);
                 externalSourceLog("external bindPlanes failed after copy\n");
                 return;
             }

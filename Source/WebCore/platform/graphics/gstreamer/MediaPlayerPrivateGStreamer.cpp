@@ -982,6 +982,9 @@ bool MediaPlayerPrivateGStreamer::prepareSeek(const SeekTarget& target)
         m_isSeekPending = true;
         if (m_isEndReached && (!player->isLooping() || !isSeamlessSeekingEnabled())) {
             GST_DEBUG_OBJECT(pipeline(), "[Seek] reset pipeline");
+            seekLog("prepareSeek resetPipeline looping=%d seamless=%d endReached=%d state=%d\n",
+                player->isLooping() ? 1 : 0, isSeamlessSeekingEnabled() ? 1 : 0, m_isEndReached ? 1 : 0,
+                static_cast<int>(state));
             m_shouldResetPipeline = true;
             if (changePipelineState(GST_STATE_PAUSED) == ChangePipelineStateResult::Failed) {
                 loadingFailed(MediaPlayer::NetworkState::Empty);
@@ -2447,6 +2450,13 @@ void MediaPlayerPrivateGStreamer::handleMessage(GstMessage* message)
 
         if (m_shouldResetPipeline || m_didErrorOccur) {
             GST_WARNING_OBJECT(pipeline(), "Ignoring error: %s (url=%s) (code=%d)", err->message, m_url.string().utf8(), err->code);
+            // this branch swallows every bus error while m_shouldResetPipeline is set, and that flag is
+            // only cleared by a transition to READY or below, so a looping player that forced PAUSED at a
+            // loop boundary can mask a real failure for the rest of the session. that is why the wedge has
+            // no error in the logs.
+            seekLog("bus ERROR SUPPRESSED reset=%d didError=%d: %s (domain=%u code=%d) from %s\n",
+                m_shouldResetPipeline ? 1 : 0, m_didErrorOccur ? 1 : 0, err->message,
+                err->domain, err->code, GST_OBJECT_NAME(GST_MESSAGE_SRC(message)));
             break;
         }
         if (g_error_matches(err.get(), GST_STREAM_ERROR, GST_STREAM_ERROR_DECRYPT_NOKEY)) {
@@ -2534,6 +2544,9 @@ void MediaPlayerPrivateGStreamer::handleMessage(GstMessage* message)
         break;
     }
     case GST_MESSAGE_ASYNC_DONE:
+        seekLog("asyncDone srcIsPipeline=%d delayingLoad=%d seeking=%d from %s\n",
+            messageSourceIsPlaybin ? 1 : 0, m_isDelayingLoad ? 1 : 0, m_isSeeking ? 1 : 0,
+            GST_OBJECT_NAME(GST_MESSAGE_SRC(message)));
         if (!messageSourceIsPlaybin || m_isDelayingLoad)
             break;
 

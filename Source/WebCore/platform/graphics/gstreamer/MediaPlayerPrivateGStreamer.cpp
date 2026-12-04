@@ -787,6 +787,15 @@ bool MediaPlayerPrivateGStreamer::doSeek(const SeekTarget& target, float rate, b
     // Default values for rate >= 0.
     MediaTime startTime = target.time, endTime = MediaTime::invalidTime();
 
+    // the loop restart seeks to exactly zero with a flush, and that is the seek after which playback
+    // never resumes. nudge the target off zero to separate "seek to zero" from "flush seek" as the
+    // trigger, without changing anything else.
+    if (rate >= 0 && startTime == MediaTime::zeroTime()) {
+        static const double loopEpsilon = getenv("WEBKIT_LOOP_EPSILON") ? atof(getenv("WEBKIT_LOOP_EPSILON")) : 0.0;
+        if (loopEpsilon > 0)
+            startTime = MediaTime::createWithSeconds(Seconds { loopEpsilon });
+    }
+
     if (rate < 0) {
         startTime = MediaTime::zeroTime();
         // If we are at beginning of media, start from the end to avoid immediate EOS.
@@ -798,7 +807,13 @@ bool MediaPlayerPrivateGStreamer::doSeek(const SeekTarget& target, float rate, b
 
     if (m_hasWebKitWebSrcSentEOS && m_downloadBuffer) {
         GST_DEBUG_OBJECT(pipeline(), "Setting high-percent=0 on GstDownloadBuffer to force 100%% buffered reporting");
-        g_object_set(m_downloadBuffer.get(), "high-percent", 0, nullptr);
+        // this fires on every seek once the source has ever reported EOS, and the flag is never
+        // reset, so for a looping clip it pokes the download buffer at every loop boundary. that is
+        // the prime suspect for the buffer sitting at zero bytes with a seek in flight, so log it.
+        seekLog("doSeek high-percent poke looping=%d seeking=%d skip=%d\n",
+            (player->isLooping()) ? 1 : 0, m_isSeeking ? 1 : 0, getenv("WEBKIT_NO_HIGHPERCENT_POKE") ? 1 : 0);
+        if (!getenv("WEBKIT_NO_HIGHPERCENT_POKE"))
+            g_object_set(m_downloadBuffer.get(), "high-percent", 0, nullptr);
     }
 
     auto flag = (player->isLooping() && isSegment) ? GST_SEEK_FLAG_SEGMENT : GST_SEEK_FLAG_FLUSH;

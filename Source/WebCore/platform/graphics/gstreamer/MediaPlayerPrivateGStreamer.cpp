@@ -282,10 +282,17 @@ struct MediaPlayerPrivateGStreamer::WCVideoFrameBridge {
         if (!context || !sharedTexture || !keyedMutex)
             return false;
         auto start = WTF::MonotonicTime::now();
-        // never block the web process main thread on the compositor, drop this frame if the shared
-        // texture is still being sampled, the next one comes in a few milliseconds.
+        // this runs on the gstreamer streaming thread, not the web process main thread (triggerRepaint
+        // asserts !isMainThread), so waiting briefly here costs a frame of decode headroom rather than
+        // blocking page work. the old zero timeout dropped about half of all 4k60 frames when the
+        // compositor held the texture. WEBKIT_BRIDGE_ACQUIRE_MS makes the wait configurable so the
+        // drop rate can be measured rather than assumed.
+        static const DWORD acquireTimeoutMs = [] {
+            auto* value = getenv("WEBKIT_BRIDGE_ACQUIRE_MS");
+            return value ? static_cast<DWORD>(atoi(value)) : 0;
+        }();
         auto acquireStart = WTF::MonotonicTime::now();
-        if (keyedMutex->AcquireSync(0, 0) != S_OK) {
+        if (keyedMutex->AcquireSync(0, acquireTimeoutMs) != S_OK) {
             auto waited = (WTF::MonotonicTime::now() - acquireStart).milliseconds();
             if (waited > 5 || !(m_acquireBusyCount++ % 120))
                 stage2BridgeLog("acquire busy count=%u waited=%.1f ms calls=%u ok=%u\n", m_acquireBusyCount, waited, m_callCount, m_pushCount);

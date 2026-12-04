@@ -2750,6 +2750,27 @@ void MediaPlayerPrivateGStreamer::processBufferingStats(GstMessage* message)
         percentage = quirksManager.correctBufferingPercentage(this, percentage, mode);
 
     updateBufferingStatus(mode, static_cast<double>(percentage));
+
+    // the loop freeze probe. queue2 posts buffering hundreds of times across the wedge and the
+    // percentage alone cannot say whether the download buffer ran dry or filled and stopped
+    // draining, so log the level too, rate limited to about once a second so a 20 minute run
+    // does not produce a million lines.
+    static MonotonicTime s_lastBufferingLog;
+    auto now = MonotonicTime::now();
+    if (s_lastBufferingLog.isNaN() || (now - s_lastBufferingLog) > 1_s) {
+        s_lastBufferingLog = now;
+        guint64 levelBytes = 0, levelTime = 0;
+        if (GstElement* src = GST_MESSAGE_SRC(message) ? GST_ELEMENT(GST_MESSAGE_SRC(message)) : nullptr) {
+            if (g_object_class_find_property(G_OBJECT_GET_CLASS(src), "current-level-bytes"))
+                g_object_get(src, "current-level-bytes", &levelBytes, nullptr);
+            if (g_object_class_find_property(G_OBJECT_GET_CLASS(src), "current-level-time"))
+                g_object_get(src, "current-level-time", &levelTime, nullptr);
+        }
+        seekLog("buffering mode=%d percent=%d level=%llu bytes %llums pos=%.3f seeking=%d playing=%d\n",
+            static_cast<int>(mode), percentage, static_cast<unsigned long long>(levelBytes),
+            static_cast<unsigned long long>(levelTime / GST_MSECOND), currentTime().toDouble(), m_isSeeking ? 1 : 0,
+            m_isPipelinePlaying ? 1 : 0);
+    }
 }
 
 void MediaPlayerPrivateGStreamer::updateMaxTimeLoaded(double percentage)

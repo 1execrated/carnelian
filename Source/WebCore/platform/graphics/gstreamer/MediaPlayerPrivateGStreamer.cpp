@@ -4371,6 +4371,8 @@ bool MediaPlayerPrivateGStreamer::isSeamlessSeekingEnabled() const
     if (!player) [[unlikely]]
         return false;
 
+    seekLog("isSeamlessSeekingEnabled called in pid %lu\n", static_cast<unsigned long>(GetCurrentProcessId()));
+
 #if PLATFORM(WIN)
     // the segment seek loop stalls after a few minutes on windows, currentTime freezes while the decoder
     // keeps producing frames. a flush seek loop is better but not clean, it survived 78 loops and 13 minutes

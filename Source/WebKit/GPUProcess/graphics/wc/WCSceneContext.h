@@ -51,6 +51,8 @@ public:
 
 private:
     const std::unique_ptr<WebCore::GLContext> m_glContext;
+    // 1 means "not asked yet and the egl default". it is the state the request needs, so there is no
+    // separate flag to disagree with it: a flag did disagree, on the first swap of a fresh context.
     int m_swapInterval { 1 };
 };
 

@@ -26,7 +26,10 @@
 #include "config.h"
 
 #include <EGL/egl.h>
+#include <cstdarg>
+#include <cstdio>
 #include <cstdlib>
+#include <process.h>
 #include "WCSceneContext.h"
 
 #if USE(GRAPHICS_LAYER_WC)
@@ -40,9 +43,24 @@ namespace WebKit {
 
 WTF_MAKE_TZONE_ALLOCATED_IMPL(WCSceneContext);
 
+// the present line says which interval a run used, and a run whose interval is wrong has to say why rather
+// than only what: a failed eglSwapInterval, a display that was never resolved and a call that never happened
+// all used to print the same default 1.
+static void swapIntervalLog(const char* message)
+{
+    if (FILE* file = fopen("M:/logs/scene-repaints.txt", "a")) {
+        fprintf(file, "%s", message);
+        fclose(file);
+    }
+}
+
 WCSceneContext::WCSceneContext(uint64_t nativeWindow)
     : m_glContext(WebCore::GLContext::create(WebCore::PlatformDisplay::sharedDisplay(), reinterpret_cast<GLNativeWindowType>(nativeWindow)))
 {
+    char line[128];
+    snprintf(line, sizeof(line), "scene context built: pid=%d ctx=%p interval=%d\n",
+        _getpid(), static_cast<void*>(this), m_swapInterval);
+    swapIntervalLog(line);
 }
 
 WCSceneContext::~WCSceneContext() = default;
@@ -63,13 +81,22 @@ void WCSceneContext::swapBuffers()
 {
 #if PLATFORM(WIN)
     // the desktop present path here waits three refresh periods per swap at interval 1, which on a 100 hz
-    // panel is 30.9 presents a second and 15.5 video copies a second while the player is pushing 60. a
-    // closing window is not worth half the frame rate, so 0 is the default and WEBKIT_EGL_SWAP_INTERVAL_1
-    // asks for vsync back.
-    static bool swapIntervalSet = false;
-    if (!swapIntervalSet) {
-        swapIntervalSet = true;
-        if (!getenv("WEBKIT_EGL_SWAP_INTERVAL_1")) {
+    // panel is 30.9 presents a second and 15.5 video copies a second while the player is pushing 60, and on
+    // youtube it was 14 presents a second against a player pushing 60. a closing window is not worth half the
+    // frame rate, so 0 is the default and WEBKIT_EGL_SWAP_INTERVAL_1 asks for vsync back.
+    //
+    // the condition is the value itself and not a "done" flag: a flag is a second piece of state that has to
+    // agree with this one, and a measured run had a fresh context report the flag as already set on its first
+    // swap while the interval was still the untouched default. a value test cannot disagree with itself, and
+    // a refused request lands on -1 so the call is made once per context either way.
+    if (m_swapInterval == 1) {
+        if (getenv("WEBKIT_EGL_SWAP_INTERVAL_1")) {
+            m_swapInterval = 1;
+            char line[160];
+            snprintf(line, sizeof(line), "swap interval: pid=%d ctx=%p kept at 1, WEBKIT_EGL_SWAP_INTERVAL_1 is set\n",
+                _getpid(), static_cast<void*>(this));
+            swapIntervalLog(line);
+        } else {
             // the display has to come from the shared platform display: eglGetCurrentDisplay() answers no
             // display on this thread, which is why every earlier run that set this knob ran at interval 1
             // and nobody could tell.
@@ -77,9 +104,15 @@ void WCSceneContext::swapBuffers()
             EGLDisplay display = platformDisplay.angleEGLDisplay();
             if (display == EGL_NO_DISPLAY)
                 display = platformDisplay.eglDisplay();
-            // -1 means asked and refused, which is a different fact from the default 1 and has to be visible:
+            // -1 means asked and refused, which is a different fact from the unset 1 and has to be visible:
             // the knob silently doing nothing is what made every earlier "interval 0" run a lie.
-            m_swapInterval = (display != EGL_NO_DISPLAY && eglSwapInterval(display, 0)) ? 0 : -1;
+            EGLBoolean accepted = display != EGL_NO_DISPLAY ? eglSwapInterval(display, 0) : EGL_FALSE;
+            m_swapInterval = accepted ? 0 : -1;
+            char line[224];
+            snprintf(line, sizeof(line), "swap interval: pid=%d ctx=%p display=%p accepted=%d error=0x%04x -> %d\n",
+                _getpid(), static_cast<void*>(this),
+                reinterpret_cast<void*>(display), accepted, eglGetError(), m_swapInterval);
+            swapIntervalLog(line);
         }
     }
 #endif

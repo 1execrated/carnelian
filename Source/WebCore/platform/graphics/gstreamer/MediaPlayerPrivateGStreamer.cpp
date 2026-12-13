@@ -5101,6 +5101,34 @@ void MediaPlayerPrivateGStreamer::checkWCBridgeProgress()
         m_wcFrameBridge->m_pushCount, m_wcFrameBridge->m_callCount,
         gst_element_state_get_name(pipelineState), gst_element_state_get_name(pending),
         gst_element_state_get_name(sinkState), position.toDouble(), duration().toDouble());
+    // a pipeline only posts async-done once every sink has prerolled, so one child that never finishes its
+    // transition holds the whole loop forever and the only visible symptom is a state change that never comes
+    // back. dump the children that are still pending, once, and the element has a name.
+    if (shouldLogStall && pipeline()) {
+        struct PendingDump {
+            static void walk(GstElement* element)
+            {
+                if (GST_IS_BIN(element)) {
+                    GstIterator* iterator = gst_bin_iterate_elements(GST_BIN_CAST(element));
+                    GValue item = G_VALUE_INIT;
+                    while (gst_iterator_next(iterator, &item) == GST_ITERATOR_OK) {
+                        walk(GST_ELEMENT_CAST(g_value_get_object(&item)));
+                        g_value_unset(&item);
+                    }
+                    gst_iterator_free(iterator);
+                }
+                GstState state = GST_STATE_VOID_PENDING;
+                GstState pending = GST_STATE_VOID_PENDING;
+                auto result = gst_element_get_state(element, &state, &pending, 0);
+                if (pending != GST_STATE_VOID_PENDING || result == GST_STATE_CHANGE_ASYNC)
+                    stage2BridgeLog("stall pending element=%s state=%s pending=%s result=%s\n",
+                        GST_ELEMENT_NAME(element), gst_element_state_get_name(state),
+                        gst_element_state_get_name(pending), gst_element_state_change_return_get_name(result));
+            }
+        };
+        PendingDump::walk(pipeline());
+    }
+
     // repair what the log just described, bounded to one attempt every two seconds so a stream that is
     // genuinely dead cannot spin the pipeline. the first attempt asks for PLAYING, which fixes the PAUSED at
     // zero shape; the second adds a flush seek, which is the only thing that moves a sink that stopped pulling.

@@ -691,7 +691,9 @@ void WCVideoLayer::paintToTextureMapper(WebCore::TextureMapper& textureMapper, c
         double uploadMs = 0;
         double unlockMs = 0;
         double bindMs = 0;
-        if (impl.externalMutex) {
+        // matches WEBKIT_BRIDGE_NO_MUTEX in the player, for measuring how much of the stall is the mutex.
+        static const bool mutexFree = getenv("WEBKIT_BRIDGE_NO_MUTEX");
+        if (impl.externalMutex && !mutexFree) {
             acquireResult = impl.externalMutex->AcquireSync(1, 0);
             handoff = acquireResult == S_OK;
             if (!handoff && (impl.externalMissCount < 4 || !(impl.externalMissCount % 240)))
@@ -769,6 +771,11 @@ void WCVideoLayer::paintToTextureMapper(WebCore::TextureMapper& textureMapper, c
             if (impl.externalPaintCount <= 6)
                 externalSourceLog("paint %u release=%.2f copy=%.2f unlock=%.2f bind=%.2f\n", impl.externalPaintCount,
                     (b - a).milliseconds(), (c - b).milliseconds(), (d - c).milliseconds(), (e - d).milliseconds());
+            // the reader holds the mutex across this copy, so a slow copy here starves the writer exactly the
+            // way a lost release would, and the sampled line only prints every thirtieth paint.
+            if (uploadMs > 20 || unlockMs > 20)
+                externalSourceLog("slow hold upload=%.1f unlock=%.1f release=%.1f bind=%.1f ms seq=%u\n",
+                    uploadMs, unlockMs, releaseMs, bindMs, impl.externalSequence);
             impl.copyTimes.append((MonotonicTime::now() - copyStart).milliseconds());
             impl.lastPaintedSequence = impl.externalSequence;
             m_copyCount++;

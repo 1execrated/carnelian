@@ -309,8 +309,12 @@ struct MediaPlayerPrivateGStreamer::WCVideoFrameBridge {
             auto* value = getenv("WEBKIT_BRIDGE_ACQUIRE_MS");
             return value ? static_cast<DWORD>(atoi(value)) : 0;
         }();
+        // WEBKIT_BRIDGE_NO_MUTEX removes the cross process keyed mutex from the handoff. it is a diagnostic:
+        // if the stalls stop without the mutex, the mutex is what deadlocks and tearing is the price of the
+        // measurement, not a design.
+        static const bool mutexFree = getenv("WEBKIT_BRIDGE_NO_MUTEX");
         auto acquireStart = WTF::MonotonicTime::now();
-        HRESULT acquireResult = keyedMutex->AcquireSync(0, acquireTimeoutMs);
+        HRESULT acquireResult = mutexFree ? S_OK : keyedMutex->AcquireSync(0, acquireTimeoutMs);
         if (acquireResult != S_OK) {
             auto waited = (WTF::MonotonicTime::now() - acquireStart).milliseconds();
             ++m_acquireBusyCount;
@@ -355,7 +359,7 @@ struct MediaPlayerPrivateGStreamer::WCVideoFrameBridge {
         auto flushDone = WTF::MonotonicTime::now();
         // a release that fails leaves the mutex held by this side at key 0, and then both sides time out
         // forever while every counter above still looks healthy.
-        HRESULT releaseResult = keyedMutex->ReleaseSync(1);
+        HRESULT releaseResult = mutexFree ? S_OK : keyedMutex->ReleaseSync(1);
         if (FAILED(releaseResult) && !(m_releaseFailCount++ % 30))
             stage2BridgeLog("release failed count=%u hr=0x%08lx deviceRemoved=0x%08lx\n", m_releaseFailCount,
                 static_cast<unsigned long>(releaseResult), static_cast<unsigned long>(device ? device->GetDeviceRemovedReason() : 0));

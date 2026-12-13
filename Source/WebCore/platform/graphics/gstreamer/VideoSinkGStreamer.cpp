@@ -56,6 +56,20 @@ static GstStaticPadTemplate s_videoSinkTemplate = GST_STATIC_PAD_TEMPLATE("sink"
 GST_DEBUG_CATEGORY_STATIC(webkitVideoSinkDebug);
 #define GST_CAT_DEFAULT webkitVideoSinkDebug
 
+// the failure this exists for: a page whose video stops and whose logs say nothing. a refused frame, a caps
+// change the sink could not take and a negotiation failure all used to reach nothing but a gst debug line
+// that is off in release, so "why is the picture gone" had no answer that did not need a debug build.
+static void sinkErrorLog(const char* format, ...)
+{
+    va_list args;
+    va_start(args, format);
+    if (FILE* file = fopen("M:/logs/mp-errors.txt", "a")) {
+        vfprintf(file, format, args);
+        fclose(file);
+    }
+    va_end(args);
+}
+
 
 enum {
     REPAINT_REQUESTED,
@@ -166,7 +180,16 @@ static GRefPtr<GstSample> webkitVideoSinkRequestRender(WebKitVideoSink* sink, Gs
 static GstFlowReturn webkitVideoSinkRender(GstBaseSink* baseSink, GstBuffer* buffer)
 {
     WebKitVideoSink* sink = WEBKIT_VIDEO_SINK(baseSink);
-    return sink->priv->scheduler.requestRender(sink, buffer) ? GST_FLOW_OK : GST_FLOW_ERROR;
+    if (sink->priv->scheduler.requestRender(sink, buffer))
+        return GST_FLOW_OK;
+    // returning error here ends the stream, so it has to be visible: the buffer that was refused, the caps
+    // it was in and which sink refused it. the page then sees a play error and this says where it came from.
+    static unsigned s_refusals = 0;
+    ++s_refusals;
+    if (!(s_refusals % 30) || s_refusals < 3)
+        sinkErrorLog("sink refused frame %u: element=%s caps=%" GST_PTR_FORMAT "\n", s_refusals,
+            GST_OBJECT_NAME(sink), sink->priv->currentCaps.get());
+    return GST_FLOW_ERROR;
 }
 
 static gboolean webkitVideoSinkUnlock(GstBaseSink* baseSink)
@@ -217,9 +240,16 @@ static gboolean webkitVideoSinkSetCaps(GstBaseSink* baseSink, GstCaps* caps)
 
     GST_DEBUG_OBJECT(sink, "Current caps %" GST_PTR_FORMAT ", setting caps %" GST_PTR_FORMAT, priv->currentCaps.get(), caps);
 
+    // a rendition switch is a caps change, so this line is where a 4k to 720p drop, a format change the
+    // bridge cannot copy, or a renegotiation the sink never sees all become readable without a debug build.
+    gchar* capsString = gst_caps_to_string(caps);
+    sinkErrorLog("sink caps: element=%s %s\n", GST_OBJECT_NAME(sink), capsString ? capsString : "(null)");
+    g_free(capsString);
+
     GstVideoInfo videoInfo;
     if (!gst_video_info_from_caps(&videoInfo, caps)) {
         GST_ERROR_OBJECT(sink, "Invalid caps %" GST_PTR_FORMAT, caps);
+        sinkErrorLog("sink caps refused as invalid: element=%s\n", GST_OBJECT_NAME(sink));
         return FALSE;
     }
 

@@ -511,8 +511,11 @@ struct MediaPlayerPrivateGStreamer::WCVideoFrameBridge {
         // no per frame flush, release sync on the keyed mutex is what orders the gpu work for the reader.
         // a release that fails leaves the mutex held by this side at key 0, and then both sides time out
         // forever while every counter above still looks healthy.
+        // the ring takes no lock at either end, so a release on this path is a driver call that fails on
+        // every frame (measured: 1891 failures in 31 s of 4k60, hr 0x887a0001) and orders nothing. only the
+        // keyed mutex path releases.
         s_loopWatchdogStreamStage = 25;
-        HRESULT releaseResult = mutexFree ? S_OK : slot.mutex->ReleaseSync(1);
+        HRESULT releaseResult = (mutexFree || ringMode) ? S_OK : slot.mutex->ReleaseSync(1);
         if (FAILED(releaseResult) && !(m_releaseFailCount++ % 30))
             stage2BridgeLog("release failed count=%u hr=0x%08lx deviceRemoved=0x%08lx\n", m_releaseFailCount,
                 static_cast<unsigned long>(releaseResult), static_cast<unsigned long>(device ? device->GetDeviceRemovedReason() : 0));
@@ -2695,6 +2698,17 @@ void MediaPlayerPrivateGStreamer::handleMessage(GstMessage* message)
     case GST_MESSAGE_ERROR: {
         gchar* errorDebug = nullptr;
         gst_message_parse_error(message, &err.outPtr(), &errorDebug);
+
+        // every bus error, before the suppression below can hide it, with the element that raised it and the
+        // gst debug string that says why. a5: an error has to have an owner and a reason that a run reads
+        // without a debug build or an environment variable.
+        if (FILE* file = fopen("M:/logs/mp-errors.txt", "a")) {
+            fprintf(file, "bus error domain=%u code=%d suppressed=%d from=%s message=%s debug=%s\n",
+                err->domain, err->code, (m_shouldResetPipeline || m_didErrorOccur) ? 1 : 0,
+                GST_OBJECT_NAME(GST_MESSAGE_SRC(message)), err->message ? err->message : "(none)",
+                errorDebug ? errorDebug : "(none)");
+            fclose(file);
+        }
 
         if (m_shouldResetPipeline || m_didErrorOccur) {
             GST_WARNING_OBJECT(pipeline(), "Ignoring error: %s (url=%s) (code=%d)", err->message, m_url.string().utf8(), err->code);

@@ -121,6 +121,16 @@ struct WCVideoLayer::Impl {
     MonotonicTime firstMissTime;
     MonotonicTime lastReopenTime;
     uint32_t lastPaintedSequence { 0 };
+    // the freezes that are felt are between copies, not inside one, so the interval is histogrammed at
+    // 1 ms and every gap of 25 ms or more is printed with the sequence numbers it sits between. the
+    // counters cost 300 bytes and one subtraction per copy.
+    std::array<uint32_t, 66> copyGapBins { };
+    uint32_t copyGapCount { 0 };
+    uint32_t copyGapOver25 { 0 };
+    double copyGapMax { 0 };
+    MonotonicTime lastCopyTime;
+    MonotonicTime lastAnnounceTime;
+    unsigned lastCopyMissCount { 0 };
     ID3D11Texture2D* externalTexture { nullptr };
     IDXGIKeyedMutex* externalMutex { nullptr };
     uint64_t openHandle { 0 };
@@ -576,6 +586,7 @@ void WCVideoLayer::setExternalTexture(uint64_t sharedHandle, const WebCore::IntS
         }
     }
     impl.externalMode = true;
+    impl.lastAnnounceTime = MonotonicTime::now();
     impl.pendingHandle = sharedHandle;
     impl.pendingSize = size;
     impl.externalSequence = sequence;
@@ -829,7 +840,25 @@ void WCVideoLayer::paintToTextureMapper(WebCore::TextureMapper& textureMapper, c
             if (uploadMs > 20 || unlockMs > 20)
                 externalSourceLog("slow hold upload=%.1f unlock=%.1f release=%.1f bind=%.1f ms seq=%u\n",
                     uploadMs, unlockMs, releaseMs, bindMs, impl.externalSequence);
-            impl.copyTimes.append((MonotonicTime::now() - copyStart).milliseconds());
+            auto copyDone = MonotonicTime::now();
+            impl.copyTimes.append((copyDone - copyStart).milliseconds());
+            if (impl.lastCopyTime) {
+                auto gap = (copyDone - impl.lastCopyTime).milliseconds();
+                ++impl.copyGapCount;
+                ++impl.copyGapBins[std::min<size_t>(impl.copyGapBins.size() - 1, static_cast<size_t>(gap))];
+                impl.copyGapMax = std::max(impl.copyGapMax, gap);
+                if (gap >= 25) {
+                    ++impl.copyGapOver25;
+                    // a gap is either the producer being late or this paint being late. the announce age and
+                    // the skipped paint count tell the two apart without a second instrument.
+                    auto announceAge = impl.lastAnnounceTime ? (copyDone - impl.lastAnnounceTime).milliseconds() : -1.0;
+                    externalSourceLog("copy gap %.1f ms between seq=%u and seq=%u skipped=%u announceAge=%.1f ms copycount=%u\n",
+                        gap, impl.lastPaintedSequence, impl.externalSequence, impl.externalMissCount - impl.lastCopyMissCount,
+                        announceAge, m_copyCount);
+                }
+            }
+            impl.lastCopyTime = copyDone;
+            impl.lastCopyMissCount = impl.externalMissCount;
             impl.lastPaintedSequence = impl.externalSequence;
             m_copyCount++;
             m_bindCount++;
@@ -856,9 +885,22 @@ void WCVideoLayer::paintToTextureMapper(WebCore::TextureMapper& textureMapper, c
             auto at = [](Vector<double>& values, double p) {
                 return values[std::min(values.size() - 1, static_cast<size_t>(p * values.size()))];
             };
+            auto gapAt = [&](double p) -> unsigned {
+                if (!impl.copyGapCount)
+                    return 0;
+                unsigned target = static_cast<unsigned>(p * impl.copyGapCount);
+                unsigned running = 0;
+                for (unsigned bin = 0; bin < impl.copyGapBins.size(); ++bin) {
+                    running += impl.copyGapBins[bin];
+                    if (running > target)
+                        return bin;
+                }
+                return impl.copyGapBins.size() - 1;
+            };
             if (FILE* file = fopen("M:/logs/wc-video-layer.txt", "a")) {
-                fprintf(file, "external frames=%u seq=%u copy p50=%.2f p99=%.2f | keyedmutex=%s | reads-to-cpu=0\n",
+                fprintf(file, "external frames=%u seq=%u copy p50=%.2f p99=%.2f | gap p50=%u p99=%u max=%.1f over25=%u/%u | keyedmutex=%s | reads-to-cpu=0\n",
                     m_copyCount, impl.externalSequence, at(copyTimes, 0.50), at(copyTimes, 0.99),
+                    gapAt(0.50), gapAt(0.99), impl.copyGapMax, impl.copyGapOver25, impl.copyGapCount,
                     impl.externalMutex ? "yes" : "no");
                 fclose(file);
             }

@@ -124,6 +124,12 @@ struct WCVideoLayer::Impl {
     ID3D11Texture2D* externalTexture { nullptr };
     IDXGIKeyedMutex* externalMutex { nullptr };
     uint64_t openHandle { 0 };
+    // the writer alternates two textures, so the handle changes on almost every frame. opening a handle
+    // costs an OpenSharedResource, which is nothing next to recreating the twin (a 4k allocation) and the
+    // egl surfaces, so the slot that is not being read is kept open and swapped in.
+    uint64_t spareHandle { 0 };
+    ID3D11Texture2D* spareTexture { nullptr };
+    IDXGIKeyedMutex* spareMutex { nullptr };
 
     PFNEGLCREATEPBUFFERFROMCLIENTBUFFERPROC_LOCAL createPbuffer { nullptr };
 
@@ -359,6 +365,15 @@ void WCVideoLayer::releaseExternalTexture()
         impl.externalMutex->Release();
         impl.externalMutex = nullptr;
     }
+    if (impl.spareTexture) {
+        impl.spareTexture->Release();
+        impl.spareTexture = nullptr;
+    }
+    if (impl.spareMutex) {
+        impl.spareMutex->Release();
+        impl.spareMutex = nullptr;
+    }
+    impl.spareHandle = 0;
     if (impl.twin) {
         impl.twin->Release();
         impl.twin = nullptr;
@@ -374,6 +389,18 @@ bool WCVideoLayer::openExternalTexture()
     if (!impl.pendingHandle || !impl.device || !impl.context)
         return false;
 
+    if (impl.pendingHandle == impl.openHandle && impl.externalTexture)
+        return true;
+
+    // the writer alternates two textures, so the handle changes on nearly every frame. the slot that is not
+    // being read is kept open, and switching to it is a pointer swap instead of an open and a twin.
+    if (impl.pendingHandle == impl.spareHandle && impl.spareTexture) {
+        std::swap(impl.externalTexture, impl.spareTexture);
+        std::swap(impl.externalMutex, impl.spareMutex);
+        std::swap(impl.openHandle, impl.spareHandle);
+        return true;
+    }
+
     HANDLE handle = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(impl.pendingHandle));
     ID3D11Texture2D* texture = nullptr;
     HRESULT hr = impl.device->OpenSharedResource(handle, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&texture));
@@ -388,32 +415,49 @@ bool WCVideoLayer::openExternalTexture()
     IDXGIKeyedMutex* mutex = nullptr;
     texture->QueryInterface(__uuidof(IDXGIKeyedMutex), reinterpret_cast<void**>(&mutex));
 
-    D3D11_TEXTURE2D_DESC twinDesc = sourceDesc;
-    twinDesc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-    twinDesc.MiscFlags = 0;
-    twinDesc.Usage = D3D11_USAGE_DEFAULT;
-    twinDesc.CPUAccessFlags = 0;
-    twinDesc.ArraySize = 1;
-    twinDesc.MipLevels = 1;
-    ID3D11Texture2D* twin = nullptr;
-    hr = impl.device->CreateTexture2D(&twinDesc, nullptr, &twin);
-    if (FAILED(hr) || !twin) {
-        WTFLogAlways("WCVideoLayer: could not create the external twin, 0x%08lx", static_cast<unsigned long>(hr));
-        if (mutex)
-            mutex->Release();
-        texture->Release();
-        return false;
+    // the twin is the copy target the egl planes wrap, so it only has to be rebuilt when the frame size
+    // changes, never when the handle does.
+    if (!impl.twin || impl.width != sourceDesc.Width || impl.height != sourceDesc.Height) {
+        D3D11_TEXTURE2D_DESC twinDesc = sourceDesc;
+        twinDesc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        twinDesc.MiscFlags = 0;
+        twinDesc.Usage = D3D11_USAGE_DEFAULT;
+        twinDesc.CPUAccessFlags = 0;
+        twinDesc.ArraySize = 1;
+        twinDesc.MipLevels = 1;
+        ID3D11Texture2D* twin = nullptr;
+        hr = impl.device->CreateTexture2D(&twinDesc, nullptr, &twin);
+        if (FAILED(hr) || !twin) {
+            WTFLogAlways("WCVideoLayer: could not create the external twin, 0x%08lx", static_cast<unsigned long>(hr));
+            if (mutex)
+                mutex->Release();
+            texture->Release();
+            return false;
+        }
+        if (impl.twin)
+            impl.twin->Release();
+        impl.twin = twin;
+        impl.planesStale = true;
     }
 
-    if (impl.twin)
-        impl.twin->Release();
-    impl.twin = twin;
-    impl.planesStale = true;
+    // the texture being read becomes the spare, so alternating handles costs two opens in total
+    if (impl.spareTexture) {
+        impl.spareTexture->Release();
+        impl.spareTexture = nullptr;
+    }
+    if (impl.spareMutex) {
+        impl.spareMutex->Release();
+        impl.spareMutex = nullptr;
+    }
+    impl.spareTexture = impl.externalTexture;
+    impl.spareMutex = impl.externalMutex;
+    impl.spareHandle = impl.openHandle;
+
     impl.externalTexture = texture;
     impl.externalMutex = mutex;
+    impl.openHandle = impl.pendingHandle;
     impl.width = sourceDesc.Width;
     impl.height = sourceDesc.Height;
-    impl.openHandle = impl.pendingHandle;
     WTFLogAlways("WCVideoLayer: external %ux%u nv12 shared texture ready, keyed mutex %s", impl.width, impl.height, mutex ? "yes" : "no");
     return true;
 }
@@ -661,14 +705,10 @@ void WCVideoLayer::paintToTextureMapper(WebCore::TextureMapper& textureMapper, c
             }
             return;
         }
-        // a stream that switches rendition hands over a new texture, and the layer used to keep the
-        // first one it opened, then waited on a keyed mutex the player had already moved off, which
-        // froze the picture at the first rendition change on youtube.
-        if (impl.pendingHandle != impl.openHandle) {
-            releasePlanes();
-            releaseExternalTexture();
-        }
-        if (!impl.externalTexture && !impl.externalOwned) {
+        // the writer alternates two textures now, so a handle change is normal traffic rather than a
+        // rendition switch: openExternalTexture swaps in the slot that is already open and only creates a
+        // twin when the frame size really changes.
+        if ((!impl.externalTexture || impl.pendingHandle != impl.openHandle) && !impl.externalOwned) {
             if (!openExternalTexture()) {
                 // once the layer has painted, a failed open is retried on the next paint instead of latching
                 // the whole layer dead: a handle that went stale between the reopen request and the open is

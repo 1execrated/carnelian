@@ -162,6 +162,34 @@ static bool wcStage2TexturePathEnabled();
 struct MediaPlayerPrivateGStreamer::WCVideoFrameBridge {
     ~WCVideoFrameBridge() { reset(); }
 
+    // two textures, each with its own keyed mutex, written alternately. one texture with one mutex makes the
+    // writer wait for the compositor on every frame, and a keyed mutex answers that wait only with a timeout:
+    // measured on youtube 2160p60, 97 percent of pushes were refused and the picture stopped, while the same
+    // page with the mutex taken out accepted every push at sixty a second.
+    struct Slot {
+        ID3D11Texture2D* texture { nullptr };
+        IDXGIKeyedMutex* mutex { nullptr };
+        HANDLE handle { nullptr };
+    };
+
+    void releaseSlots()
+    {
+        for (auto& slot : m_slots) {
+            if (slot.mutex) {
+                slot.mutex->Release();
+                slot.mutex = nullptr;
+            }
+            if (slot.texture) {
+                slot.texture->Release();
+                slot.texture = nullptr;
+            }
+            slot.handle = nullptr;
+        }
+        sharedTexture = nullptr;
+        keyedMutex = nullptr;
+        sharedHandle = nullptr;
+    }
+
     void reset()
     {
         for (auto** query : { &m_copyStartQuery, &m_copyStopQuery, &m_copyDisjointQuery }) {
@@ -171,14 +199,7 @@ struct MediaPlayerPrivateGStreamer::WCVideoFrameBridge {
             }
         }
         m_lastGpuCopyMs = -1;
-        if (keyedMutex) {
-            keyedMutex->Release();
-            keyedMutex = nullptr;
-        }
-        if (sharedTexture) {
-            sharedTexture->Release();
-            sharedTexture = nullptr;
-        }
+        releaseSlots();
         if (context) {
             context->Release();
             context = nullptr;
@@ -189,6 +210,38 @@ struct MediaPlayerPrivateGStreamer::WCVideoFrameBridge {
         }
         width = height = 0;
         format = DXGI_FORMAT_UNKNOWN;
+        m_writeIndex = 0;
+    }
+
+    bool createSlot(Slot& slot, const D3D11_TEXTURE2D_DESC& sourceDesc)
+    {
+        D3D11_TEXTURE2D_DESC desc = sourceDesc;
+        desc.ArraySize = 1;
+        desc.MipLevels = 1;
+        desc.BindFlags = 0;
+        desc.Usage = D3D11_USAGE_DEFAULT;
+        desc.CPUAccessFlags = 0;
+        // shared and shared keyed mutex are mutually exclusive, only the keyed mutex variant is valid
+        // and it is also the one that gives a GetSharedHandle usable by another process.
+        desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
+        if (FAILED(device->CreateTexture2D(&desc, nullptr, &slot.texture)) || !slot.texture) {
+            stage2BridgeLog("bridge texture create failed hr=0x%08lx deviceRemoved=0x%08lx\n",
+                static_cast<unsigned long>(device->GetDeviceRemovedReason()), static_cast<unsigned long>(device->GetDeviceRemovedReason()));
+            return false;
+        }
+        IDXGIResource* dxgiResource = nullptr;
+        if (FAILED(slot.texture->QueryInterface(__uuidof(IDXGIResource), reinterpret_cast<void**>(&dxgiResource))) || !dxgiResource)
+            return false;
+        HRESULT hr = dxgiResource->GetSharedHandle(&slot.handle);
+        dxgiResource->Release();
+        if (FAILED(hr) || !slot.handle) {
+            stage2BridgeLog("bridge GetSharedHandle failed hr=0x%08lx deviceRemoved=0x%08lx\n",
+                static_cast<unsigned long>(hr), static_cast<unsigned long>(device->GetDeviceRemovedReason()));
+            return false;
+        }
+        if (FAILED(slot.texture->QueryInterface(__uuidof(IDXGIKeyedMutex), reinterpret_cast<void**>(&slot.mutex))) || !slot.mutex)
+            return false;
+        return true;
     }
 
     bool ensure(ID3D11Texture2D* source, const D3D11_TEXTURE2D_DESC& sourceDesc, WebCore::WCMediaPlatformLayer* proxy)
@@ -206,8 +259,15 @@ struct MediaPlayerPrivateGStreamer::WCVideoFrameBridge {
             s_loggedDevice = sourceDevice;
             stage2BridgeLog("bridge device %p (removed=0x%08lx)\n", (void*)sourceDevice, static_cast<unsigned long>(sourceDevice->GetDeviceRemovedReason()));
         }
-        if (device == sourceDevice && width == sourceDesc.Width && height == sourceDesc.Height)
-            return sourceDevice->Release(), true;
+        if (device == sourceDevice && width == sourceDesc.Width && height == sourceDesc.Height && m_slots[0].texture) {
+            sourceDevice->Release();
+            if (!sharedTexture) {
+                sharedTexture = m_slots[0].texture;
+                keyedMutex = m_slots[0].mutex;
+                sharedHandle = m_slots[0].handle;
+            }
+            return true;
+        }
 
         // a texture that is recreated can be handed the same shared handle value by the runtime, and the
         // compositor compares handles, so the recreation has to say so out loud.
@@ -246,52 +306,36 @@ struct MediaPlayerPrivateGStreamer::WCVideoFrameBridge {
             }
             stage2BridgeLog("bridge opened gpu owned texture handle=%llu (previous %llu)\n",
                 static_cast<unsigned long long>(remoteHandle), static_cast<unsigned long long>(previousHandle));
+            m_slots[0].texture = openedTexture;
+            m_slots[0].mutex = openedMutex;
+            m_slots[0].handle = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(remoteHandle));
             sharedTexture = openedTexture;
             keyedMutex = openedMutex;
-            sharedHandle = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(remoteHandle));
+            sharedHandle = m_slots[0].handle;
             width = sourceDesc.Width;
             height = sourceDesc.Height;
             format = sourceDesc.Format;
-            stage2BridgeLog("bridge opened the gpu owned texture handle=%llu %ux%u\n", static_cast<unsigned long long>(remoteHandle), width, height);
             return true;
         }
 
-        D3D11_TEXTURE2D_DESC desc = sourceDesc;
-        desc.ArraySize = 1;
-        desc.MipLevels = 1;
-        desc.BindFlags = 0;
-        desc.Usage = D3D11_USAGE_DEFAULT;
-        desc.CPUAccessFlags = 0;
-        // shared and shared keyed mutex are mutually exclusive, only the keyed mutex variant is valid
-        // and it is also the one that gives a GetSharedHandle usable by another process.
-        desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
-        if (FAILED(device->CreateTexture2D(&desc, nullptr, &sharedTexture)) || !sharedTexture) {
-            stage2BridgeLog("bridge texture create failed hr=0x%08lx deviceRemoved=0x%08lx\n", static_cast<unsigned long>(device->GetDeviceRemovedReason()), static_cast<unsigned long>(device->GetDeviceRemovedReason()));
+        if (!createSlot(m_slots[0], sourceDesc)) {
             reset();
             return false;
         }
-        IDXGIResource* dxgiResource = nullptr;
-        if (FAILED(sharedTexture->QueryInterface(__uuidof(IDXGIResource), reinterpret_cast<void**>(&dxgiResource))) || !dxgiResource) {
-            reset();
-            return false;
-        }
-        HRESULT hr = dxgiResource->GetSharedHandle(&sharedHandle);
-        dxgiResource->Release();
-        if (FAILED(hr) || !sharedHandle) {
-            stage2BridgeLog("bridge GetSharedHandle failed hr=0x%08lx deviceRemoved=0x%08lx\n", static_cast<unsigned long>(hr), static_cast<unsigned long>(device->GetDeviceRemovedReason()));
-            reset();
-            return false;
-        }
-        if (FAILED(sharedTexture->QueryInterface(__uuidof(IDXGIKeyedMutex), reinterpret_cast<void**>(&keyedMutex))) || !keyedMutex) {
-            reset();
-            return false;
-        }
-        stage2BridgeLog("bridge texture new %ux%u handle=%llu (previous %llu)\n", width, height,
-            static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(sharedHandle)),
+        stage2BridgeLog("bridge texture new %ux%u handle=%llu (previous %llu)\n", sourceDesc.Width, sourceDesc.Height,
+            static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(m_slots[0].handle)),
             static_cast<unsigned long long>(previousHandle));
+        // the second slot is what keeps the writer from waiting for the compositor. one slot still works when
+        // it cannot be created, just with the wait this bridge exists to remove.
+        if (!createSlot(m_slots[1], sourceDesc))
+            stage2BridgeLog("bridge second slot unavailable, the writer will wait again\n");
+        sharedTexture = m_slots[0].texture;
+        keyedMutex = m_slots[0].mutex;
+        sharedHandle = m_slots[0].handle;
         width = sourceDesc.Width;
         height = sourceDesc.Height;
         format = sourceDesc.Format;
+        m_writeIndex = 0;
         return true;
     }
 
@@ -301,10 +345,10 @@ struct MediaPlayerPrivateGStreamer::WCVideoFrameBridge {
             return false;
         auto start = WTF::MonotonicTime::now();
         // this runs on the gstreamer streaming thread, not the web process main thread (triggerRepaint
-        // asserts !isMainThread), so waiting briefly here costs a frame of decode headroom rather than
-        // blocking page work. the old zero timeout dropped about half of all 4k60 frames when the
-        // compositor held the texture. WEBKIT_BRIDGE_ACQUIRE_MS makes the wait configurable so the
-        // drop rate can be measured rather than assumed.
+        // asserts !isMainThread), so a wait here costs decode headroom rather than blocking page work. it
+        // does not wait: with two slots the writer takes whichever mutex is free and drops the frame when both
+        // are busy, because a dropped frame recovers and a stalled streaming thread does not.
+        // WEBKIT_BRIDGE_ACQUIRE_MS makes the wait configurable so the drop rate can be measured.
         static const DWORD acquireTimeoutMs = [] {
             auto* value = getenv("WEBKIT_BRIDGE_ACQUIRE_MS");
             return value ? static_cast<DWORD>(atoi(value)) : 0;
@@ -313,15 +357,25 @@ struct MediaPlayerPrivateGStreamer::WCVideoFrameBridge {
         // if the stalls stop without the mutex, the mutex is what deadlocks and tearing is the price of the
         // measurement, not a design.
         static const bool mutexFree = getenv("WEBKIT_BRIDGE_NO_MUTEX");
-        auto acquireStart = WTF::MonotonicTime::now();
-        HRESULT acquireResult = mutexFree ? S_OK : keyedMutex->AcquireSync(0, acquireTimeoutMs);
-        if (acquireResult != S_OK) {
-            auto waited = (WTF::MonotonicTime::now() - acquireStart).milliseconds();
+        int slotIndex = -1;
+        HRESULT acquireResult = E_FAIL;
+        for (unsigned attempt = 0; attempt < 2 && slotIndex < 0; ++attempt) {
+            auto candidate = static_cast<size_t>((m_writeIndex + attempt) % 2);
+            if (!m_slots[candidate].texture || !m_slots[candidate].mutex)
+                continue;
+            acquireResult = mutexFree ? S_OK : m_slots[candidate].mutex->AcquireSync(0, acquireTimeoutMs);
+            if (acquireResult == S_OK)
+                slotIndex = static_cast<int>(candidate);
+        }
+        if (slotIndex < 0) {
+            auto waited = (WTF::MonotonicTime::now() - start).milliseconds();
             ++m_acquireBusyCount;
             if (waited > 5 || !(m_acquireBusyCount % 30))
                 stage2BridgeLog("acquire busy count=%u waited=%.1f ms calls=%u ok=%u hr=0x%08lx deviceRemoved=0x%08lx\n", m_acquireBusyCount, waited, m_callCount, m_pushCount, static_cast<unsigned long>(acquireResult), static_cast<unsigned long>(device ? device->GetDeviceRemovedReason() : 0));
             return false;
         }
+        auto& slot = m_slots[static_cast<size_t>(slotIndex)];
+
         // the cpu call returns as soon as the copy is queued, and the keyed mutex only changes hands when
         // the gpu finishes it, so the submit time says nothing about the hold the reader waits on. two
         // timestamps and a disjoint query measure the copy itself, read a frame later so the read never
@@ -349,28 +403,33 @@ struct MediaPlayerPrivateGStreamer::WCVideoFrameBridge {
             context->End(m_copyStartQuery);
         }
         auto copyStart = WTF::MonotonicTime::now();
-        context->CopySubresourceRegion(sharedTexture, 0, 0, 0, 0, source, subresource, nullptr);
+        context->CopySubresourceRegion(slot.texture, 0, 0, 0, 0, source, subresource, nullptr);
         auto copyDone = WTF::MonotonicTime::now();
         if (timed) {
             context->End(m_copyStopQuery);
             context->End(m_copyDisjointQuery);
         }
-        // no per frame flush, release sync on the keyed mutex is what orders the gpu work for the reader
-        auto flushDone = WTF::MonotonicTime::now();
+        // no per frame flush, release sync on the keyed mutex is what orders the gpu work for the reader.
         // a release that fails leaves the mutex held by this side at key 0, and then both sides time out
         // forever while every counter above still looks healthy.
-        HRESULT releaseResult = mutexFree ? S_OK : keyedMutex->ReleaseSync(1);
+        HRESULT releaseResult = mutexFree ? S_OK : slot.mutex->ReleaseSync(1);
         if (FAILED(releaseResult) && !(m_releaseFailCount++ % 30))
             stage2BridgeLog("release failed count=%u hr=0x%08lx deviceRemoved=0x%08lx\n", m_releaseFailCount,
                 static_cast<unsigned long>(releaseResult), static_cast<unsigned long>(device ? device->GetDeviceRemovedReason() : 0));
+        sharedTexture = slot.texture;
+        keyedMutex = slot.mutex;
+        sharedHandle = slot.handle;
+        m_writeIndex = (static_cast<unsigned>(slotIndex) + 1) % 2;
         sequence++;
         auto total = (WTF::MonotonicTime::now() - start).milliseconds();
         m_pushCount++;
         if (!(m_pushCount % 60))
-            stage2BridgeLog("bridge calls=%u ok=%u acquireFail=%u total=%.1f copy=%.1f gpuCopy=%.2f\n", m_callCount, m_pushCount, m_acquireBusyCount, total, (copyDone - copyStart).milliseconds(), m_lastGpuCopyMs);
+            stage2BridgeLog("bridge calls=%u ok=%u acquireFail=%u total=%.1f copy=%.1f gpuCopy=%.2f slot=%d\n", m_callCount, m_pushCount, m_acquireBusyCount, total, (copyDone - copyStart).milliseconds(), m_lastGpuCopyMs, slotIndex);
         return true;
     }
 
+    Slot m_slots[2];
+    unsigned m_writeIndex { 0 };
     ID3D11Device* device { nullptr };
     ID3D11DeviceContext* context { nullptr };
     ID3D11Texture2D* sharedTexture { nullptr };

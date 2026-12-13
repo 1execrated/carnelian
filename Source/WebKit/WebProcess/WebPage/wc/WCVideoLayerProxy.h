@@ -46,11 +46,7 @@ public:
 
     // the last sequence the compositor says it copied for this layer. the writer uses it to pick a slot it may
     // write without ever waiting on the gpu.
-    uint32_t paintedCredit() const final
-    {
-        auto* page = m_creditPage.load(std::memory_order_acquire);
-        return page ? page->load(std::memory_order_relaxed) : 0;
-    }
+    uint32_t paintedCredit() const final;
 
 private:
     void createCreditPage(uint64_t identifier);

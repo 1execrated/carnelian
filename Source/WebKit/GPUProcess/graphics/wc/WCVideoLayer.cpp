@@ -96,6 +96,13 @@ struct WCVideoLayer::Impl {
 
     ID3D11Device* device { nullptr };
     ID3D11DeviceContext* context { nullptr };
+    // the credit used to be published the moment the copy was submitted, which is a claim about the queue and
+    // not about the gpu: a writer that believed it could overwrite a slot the gpu was still reading. one event
+    // query turns the claim into "this copy has finished", and it is polled with a zero timeout on a later
+    // paint, so nothing here ever waits.
+    ID3D11Query* copyQuery { nullptr };
+    uint32_t pendingCreditSequence { 0 };
+    bool creditPending { false };
     ID3D11Texture2D* twin { nullptr };
     uint32_t width { 0 };
     uint32_t height { 0 };
@@ -391,6 +398,11 @@ void WCVideoLayer::releaseExternalTexture()
         impl.spareMutex = nullptr;
     }
     impl.spareHandle = 0;
+    if (impl.copyQuery) {
+        impl.copyQuery->Release();
+        impl.copyQuery = nullptr;
+    }
+    impl.creditPending = false;
     if (impl.twin) {
         impl.twin->Release();
         impl.twin = nullptr;
@@ -434,6 +446,41 @@ bool WCVideoLayer::openExternalTexture()
 
     D3D11_TEXTURE2D_DESC sourceDesc { };
     texture->GetDesc(&sourceDesc);
+    // read the freshly opened texture before anything copies from it: a non zero answer here and a zero twin after
+    // the copy blames the copy, a zero answer blames the open, and the two need different fixes.
+    static const bool probeOpen = getenv("WEBKIT_LAYER_PROBE");
+    if (probeOpen) {
+        D3D11_TEXTURE2D_DESC staging = sourceDesc;
+        staging.Usage = D3D11_USAGE_STAGING;
+        staging.BindFlags = 0;
+        staging.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        staging.MiscFlags = 0;
+        staging.Width = 8;
+        staging.Height = 8;
+        staging.ArraySize = 1;
+        staging.MipLevels = 1;
+        ID3D11Texture2D* copy = nullptr;
+        int openedY = -2;
+        if (SUCCEEDED(impl.device->CreateTexture2D(&staging, nullptr, &copy)) && copy) {
+            D3D11_BOX box { };
+            box.left = 1000;
+            box.top = 1000;
+            box.front = 0;
+            box.right = 1008;
+            box.bottom = 1008;
+            box.back = 1;
+            impl.context->CopySubresourceRegion(copy, 0, 0, 0, 0, texture, 0, &box);
+            D3D11_MAPPED_SUBRESOURCE mapped { };
+            if (SUCCEEDED(impl.context->Map(copy, 0, D3D11_MAP_READ, 0, &mapped)) && mapped.pData) {
+                openedY = static_cast<int>(static_cast<unsigned char*>(mapped.pData)[0]);
+                impl.context->Unmap(copy, 0);
+            }
+            copy->Release();
+        }
+        externalSourceLog("open probe handle=%llu fmt=%u %ux%u misc=0x%08x bind=0x%08x openedY=%d\n",
+            static_cast<unsigned long long>(impl.pendingHandle), static_cast<unsigned>(sourceDesc.Format),
+            sourceDesc.Width, sourceDesc.Height, sourceDesc.MiscFlags, sourceDesc.BindFlags, openedY);
+    }
     IDXGIKeyedMutex* mutex = nullptr;
     texture->QueryInterface(__uuidof(IDXGIKeyedMutex), reinterpret_cast<void**>(&mutex));
 
@@ -766,6 +813,15 @@ void WCVideoLayer::paintToTextureMapper(WebCore::TextureMapper& textureMapper, c
             }
         }
 
+        if (m_credit && impl.creditPending && impl.copyQuery) {
+            // D3D11_QUERY_EVENT answers a BOOL, not a UINT64: asking for eight bytes is E_INVALIDARG forever and
+            // the credit sat at zero while the picture played perfectly, which is why this is spelled out.
+            BOOL finished = FALSE;
+            if (impl.context->GetData(impl.copyQuery, &finished, sizeof(finished), 0) == S_OK) {
+                m_credit->store(impl.pendingCreditSequence, std::memory_order_relaxed);
+                impl.creditPending = false;
+            }
+        }
         impl.externalPaintCount++;
         auto copyStart = MonotonicTime::now();
         HRESULT acquireResult = S_OK;
@@ -850,6 +906,46 @@ void WCVideoLayer::paintToTextureMapper(WebCore::TextureMapper& textureMapper, c
             auto b = MonotonicTime::now();
             impl.context->CopySubresourceRegion(impl.twin, 0, 0, 0, 0, impl.externalTexture, 0, nullptr);
             impl.context->Flush();
+            // a layer painted as flat green is a sampled texture of zeros, and the question that decides the fix is
+            // which of the two textures is zero: if the source the compositor opened has the picture, the copy is
+            // broken; if the source is zero too, the compositor opened the wrong texture or the writer wrote zeros.
+            // one pixel from each, once a second, only when asked.
+            static const bool probe = getenv("WEBKIT_LAYER_PROBE");
+            if (probe && !(m_copyCount % 60)) {
+                auto readPixel = [&](ID3D11Texture2D* texture) -> int {
+                    if (!texture)
+                        return -1;
+                    D3D11_TEXTURE2D_DESC desc { };
+                    texture->GetDesc(&desc);
+                    D3D11_TEXTURE2D_DESC staging = desc;
+                    staging.Usage = D3D11_USAGE_STAGING;
+                    staging.BindFlags = 0;
+                    staging.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+                    staging.MiscFlags = 0;
+                    staging.Width = 8;
+                    staging.Height = 8;
+                    ID3D11Texture2D* copy = nullptr;
+                    if (FAILED(impl.device->CreateTexture2D(&staging, nullptr, &copy)) || !copy)
+                        return -2;
+                    D3D11_BOX box { };
+                    box.left = 1000;
+                    box.top = 1000;
+                    box.front = 0;
+                    box.right = 1008;
+                    box.bottom = 1008;
+                    box.back = 1;
+                    impl.context->CopySubresourceRegion(copy, 0, 0, 0, 0, texture, 0, &box);
+                    D3D11_MAPPED_SUBRESOURCE mapped { };
+                    int value = -3;
+                    if (SUCCEEDED(impl.context->Map(copy, 0, D3D11_MAP_READ, 0, &mapped)) && mapped.pData) {
+                        value = static_cast<int>(static_cast<unsigned char*>(mapped.pData)[0]);
+                        impl.context->Unmap(copy, 0);
+                    }
+                    copy->Release();
+                    return value;
+                };
+                externalSourceLog("probe seq=%u sourceY=%d twinY=%d\n", impl.externalSequence, readPixel(impl.externalTexture), readPixel(impl.twin));
+            }
             auto c = MonotonicTime::now();
             if (impl.externalMutex && !mutexFree) {
                 HRESULT readerReleaseResult = impl.externalMutex->ReleaseSync(0);
@@ -900,10 +996,22 @@ void WCVideoLayer::paintToTextureMapper(WebCore::TextureMapper& textureMapper, c
             impl.lastCopyTime = copyDone;
             impl.lastCopyMissCount = impl.externalMissCount;
             impl.lastPaintedSequence = impl.externalSequence;
-            // publish the credit after the copy has landed. relaxed is enough: the writer only uses it to pick a
-            // slot it may write, it does not synchronise anything else with it.
-            if (m_credit)
-                m_credit->store(impl.externalSequence, std::memory_order_relaxed);
+            // mark this copy so a later paint can ask whether the gpu finished it, and only then publish the
+            // credit. relaxed is enough: the writer uses it to pick a slot it may write and synchronises nothing
+            // else with it. one query is ever in flight, so a paint that arrives while the last one is still
+            // running simply publishes nothing and the next one does.
+            if (m_credit && !impl.creditPending) {
+                if (!impl.copyQuery) {
+                    D3D11_QUERY_DESC queryDesc { D3D11_QUERY_EVENT, 0 };
+                    if (FAILED(impl.device->CreateQuery(&queryDesc, &impl.copyQuery)))
+                        impl.copyQuery = nullptr;
+                }
+                if (impl.copyQuery) {
+                    impl.context->End(impl.copyQuery);
+                    impl.pendingCreditSequence = impl.externalSequence;
+                    impl.creditPending = true;
+                }
+            }
             m_copyCount++;
             m_bindCount++;
         } else if (!impl.planesBound) {

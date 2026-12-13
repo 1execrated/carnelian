@@ -96,12 +96,53 @@ void WCVideoLayerProxy::updateVideoFrame(uint64_t sharedHandle, const WebCore::I
         connection->connection().send(Messages::GPUConnectionToWebProcess::UpdateWCVideoLayerTexture(m_identifier, sharedHandle, size, sequence), 0);
 }
 
+uint32_t WCVideoLayerProxy::paintedCredit() const
+{
+    auto* page = m_creditPage.load(std::memory_order_acquire);
+    auto credit = page ? page->load(std::memory_order_relaxed) : 0;
+    // a compositor that stalls will not stall on request, and the writer's behaviour during a stall is the last
+    // thing a1c has to prove: it must drop frames, never wait, and recover the moment the credit returns. so the
+    // stall is produced here instead of hoped for, by freezing this answer for a window that starts a fixed time
+    // after the first read. the writer only ever sees a credit that stops moving, which is exactly what a stalled
+    // compositor looks like from there.
+    static const unsigned stallMs = [] {
+        auto* value = getenv("WEBKIT_VIDEO_CREDIT_STALL_MS");
+        return value ? static_cast<unsigned>(atoi(value)) : 0u;
+    }();
+    if (!stallMs)
+        return credit;
+    static const unsigned long long afterMs = [] {
+        auto* value = getenv("WEBKIT_VIDEO_CREDIT_STALL_AFTER_MS");
+        return value ? static_cast<unsigned long long>(atoll(value)) : 6000ull;
+    }();
+    static const unsigned long long firstRead = GetTickCount64();
+    static unsigned long long stallFrom = 0;
+    static unsigned long long stallUntil = 0;
+    static uint32_t anchor = 0;
+    static bool released = false;
+    auto now = GetTickCount64();
+    if (!stallFrom && now - firstRead >= afterMs) {
+        stallFrom = now;
+        stallUntil = now + stallMs;
+        anchor = credit;
+        WTFLogAlways("WCVideoLayerProxy: credit stalled at %u for %u ms", credit, stallMs);
+    }
+    if (stallFrom && now < stallUntil)
+        return anchor;
+    if (stallFrom && !released) {
+        released = true;
+        WTFLogAlways("WCVideoLayerProxy: credit released at %u after %u ms", credit, stallMs);
+    }
+    return credit;
+}
+
 void WCVideoLayerProxy::createCreditPage(uint64_t identifier)
 {
     // the gpu process opens this by name the first time it paints the layer, so there is no message, no
     // generator and no argument plumbed through an existing one. one page, one counter.
-    static const bool creditEnabled = getenv("WEBKIT_VIDEO_CREDIT");
-    if (!creditEnabled)
+    // set is not the same as on: an env knob read with getenv alone turns on for the value zero.
+    auto* creditValue = getenv("WEBKIT_VIDEO_CREDIT");
+    if (!creditValue || !creditValue[0] || creditValue[0] == '0')
         return;
     WCHAR name[64];
     swprintf(name, 64, L"Local\carnelian-video-credit-%llx", static_cast<unsigned long long>(identifier));

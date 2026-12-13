@@ -492,9 +492,18 @@ struct MediaPlayerPrivateGStreamer::WCVideoFrameBridge {
         if (slotIndex < 0) {
             auto waited = (WTF::MonotonicTime::now() - start).milliseconds();
             ++m_acquireBusyCount;
+            m_lastRefusedTime = start;
+            m_refusedSinceLastPush = true;
             if (waited > 5 || !(m_acquireBusyCount % 30))
                 stage2BridgeLog("acquire busy count=%u waited=%.1f ms calls=%u ok=%u ring=%d busy=%u seq=%u slots=%u/%u/%u hr=0x%08lx\n", m_acquireBusyCount, waited, m_callCount, m_pushCount, static_cast<int>(ringMode), m_ringBusy, sequence, m_slots[0].announcedSequence, m_slots[1].announcedSequence, m_slots[2].announcedSequence, static_cast<unsigned long>(acquireResult));
             return false;
+        }
+        // a1c asks how long recovery takes, and the only honest place to answer is here: the distance from the
+        // last refused frame to the first accepted one, in the same clock and the same log as everything else.
+        if (m_refusedSinceLastPush) {
+            m_refusedSinceLastPush = false;
+            stage2BridgeLog("recovered %.1f ms after the last refused frame (refused=%u)\n",
+                (start - m_lastRefusedTime).milliseconds(), m_acquireBusyCount);
         }
         auto& slot = m_slots[static_cast<size_t>(slotIndex)];
 
@@ -538,6 +547,47 @@ struct MediaPlayerPrivateGStreamer::WCVideoFrameBridge {
         // the ring takes no lock at either end, so a release on this path is a driver call that fails on
         // every frame (measured: 1891 failures in 31 s of 4k60, hr 0x887a0001) and orders nothing. only the
         // keyed mutex path releases.
+        // the compositor opened the handle and read zeros, so the question is whether the decoder hands zeros or
+        // whether the copy into the slot never lands. one pixel from each, once a second, only when asked.
+        static const bool probeCopies = getenv("WEBKIT_LAYER_PROBE");
+        if (probeCopies && !(m_pushCount % 60)) {
+            auto readPixel = [&](ID3D11Texture2D* texture) -> int {
+                if (!texture)
+                    return -1;
+                D3D11_TEXTURE2D_DESC desc { };
+                texture->GetDesc(&desc);
+                D3D11_TEXTURE2D_DESC staging = desc;
+                staging.Usage = D3D11_USAGE_STAGING;
+                staging.BindFlags = 0;
+                staging.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+                staging.MiscFlags = 0;
+                staging.Width = 8;
+                staging.Height = 8;
+                staging.ArraySize = 1;
+                staging.MipLevels = 1;
+                ID3D11Texture2D* copy = nullptr;
+                if (FAILED(device->CreateTexture2D(&staging, nullptr, &copy)) || !copy)
+                    return -2;
+                D3D11_BOX box { };
+                box.left = 1000;
+                box.top = 1000;
+                box.front = 0;
+                box.right = 1008;
+                box.bottom = 1008;
+                box.back = 1;
+                context->CopySubresourceRegion(copy, 0, 0, 0, 0, texture, 0, &box);
+                D3D11_MAPPED_SUBRESOURCE mapped { };
+                int value = -3;
+                if (SUCCEEDED(context->Map(copy, 0, D3D11_MAP_READ, 0, &mapped)) && mapped.pData) {
+                    value = static_cast<int>(static_cast<unsigned char*>(mapped.pData)[0]);
+                    context->Unmap(copy, 0);
+                }
+                copy->Release();
+                return value;
+            };
+            stage2BridgeLog("writer probe seq=%u sourceY=%d slotY=%d subresource=%u\n",
+                sequence, readPixel(source), readPixel(slot.texture), subresource);
+        }
         s_loopWatchdogStreamStage = 25;
         HRESULT releaseResult = (mutexFree || ringMode) ? S_OK : slot.mutex->ReleaseSync(1);
         if (FAILED(releaseResult) && !(m_releaseFailCount++ % 30))
@@ -573,6 +623,8 @@ struct MediaPlayerPrivateGStreamer::WCVideoFrameBridge {
     // the credit side of the ring: how many slot picks were decided by the compositor's own answer, and how
     // many by age, so a run says which rule was actually in force.
     WebCore::WCMediaPlatformLayer* creditSource { nullptr };
+    WTF::MonotonicTime m_lastRefusedTime;
+    bool m_refusedSinceLastPush { false };
     unsigned m_slotPicksByCredit { 0 };
     unsigned m_ringBusyByCredit { 0 };
     ID3D11Device* device { nullptr };

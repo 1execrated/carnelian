@@ -696,9 +696,10 @@ void WCVideoLayer::paintToTextureMapper(WebCore::TextureMapper& textureMapper, c
         externalSourceLog("paint in %u handle=%llu\n", m_paintEntries,
             static_cast<unsigned long long>(m_impl->openHandle));
     if (m_paintEntries <= 5 || !(m_paintEntries % 300))
-        externalSourceLog("paint entry %u failed=%d init=%d external=%d handle=%llu\n", m_paintEntries,
-            m_failed ? 1 : 0, m_initialized ? 1 : 0, m_impl->externalMode ? 1 : 0,
-            static_cast<unsigned long long>(m_impl->pendingHandle));
+        externalSourceLog("paint entry layer=%p %u failed=%d init=%d external=%d copies=%u binds=%u paintedSeq=%u pendingSeq=%u handle=%llu twin=%p\n",
+            this, m_paintEntries, m_failed ? 1 : 0, m_initialized ? 1 : 0, m_impl->externalMode ? 1 : 0,
+            m_copyCount, m_bindCount, m_impl->lastPaintedSequence, m_impl->externalSequence,
+            static_cast<unsigned long long>(m_impl->pendingHandle), static_cast<void*>(m_impl->twin));
 
     // the face of a dead shared texture: a flat marker where the video should be, so a broken handoff is not
     // mistaken for a frozen picture or black content. it is drawn every paint until an open succeeds again,

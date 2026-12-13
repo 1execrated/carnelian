@@ -379,43 +379,31 @@ bool WCVideoLayer::openExternalTexture()
     IDXGIKeyedMutex* mutex = nullptr;
     texture->QueryInterface(__uuidof(IDXGIKeyedMutex), reinterpret_cast<void**>(&mutex));
 
-    // the twin and the pbuffers over it only have to be rebuilt when the frame size changes. the player
-    // alternates between two shared textures of one size, so a new handle is just a different texture to
-    // copy from, and rebuilding the planes per frame was the flashing nine frames a second path.
-    if (!impl.twin || impl.width != sourceDesc.Width || impl.height != sourceDesc.Height) {
-        D3D11_TEXTURE2D_DESC twinDesc = sourceDesc;
-        twinDesc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-        twinDesc.MiscFlags = 0;
-        twinDesc.Usage = D3D11_USAGE_DEFAULT;
-        twinDesc.CPUAccessFlags = 0;
-        twinDesc.ArraySize = 1;
-        twinDesc.MipLevels = 1;
-        ID3D11Texture2D* twin = nullptr;
-        hr = impl.device->CreateTexture2D(&twinDesc, nullptr, &twin);
-        if (FAILED(hr) || !twin) {
-            WTFLogAlways("WCVideoLayer: could not create the external twin, 0x%08lx", static_cast<unsigned long>(hr));
-            if (mutex)
-                mutex->Release();
-            texture->Release();
-            return false;
-        }
-        if (impl.twin)
-            releasePlanes();
-        if (impl.twin)
-            impl.twin->Release();
-        impl.twin = twin;
-        impl.width = sourceDesc.Width;
-        impl.height = sourceDesc.Height;
-        impl.planesStale = true;
+    D3D11_TEXTURE2D_DESC twinDesc = sourceDesc;
+    twinDesc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    twinDesc.MiscFlags = 0;
+    twinDesc.Usage = D3D11_USAGE_DEFAULT;
+    twinDesc.CPUAccessFlags = 0;
+    twinDesc.ArraySize = 1;
+    twinDesc.MipLevels = 1;
+    ID3D11Texture2D* twin = nullptr;
+    hr = impl.device->CreateTexture2D(&twinDesc, nullptr, &twin);
+    if (FAILED(hr) || !twin) {
+        WTFLogAlways("WCVideoLayer: could not create the external twin, 0x%08lx", static_cast<unsigned long>(hr));
+        if (mutex)
+            mutex->Release();
+        texture->Release();
+        return false;
     }
 
-    if (impl.externalTexture)
-        impl.externalTexture->Release();
-    if (impl.externalMutex)
-        impl.externalMutex->Release();
-
+    if (impl.twin)
+        impl.twin->Release();
+    impl.twin = twin;
+    impl.planesStale = true;
     impl.externalTexture = texture;
     impl.externalMutex = mutex;
+    impl.width = sourceDesc.Width;
+    impl.height = sourceDesc.Height;
     impl.openHandle = impl.pendingHandle;
     WTFLogAlways("WCVideoLayer: external %ux%u nv12 shared texture ready, keyed mutex %s", impl.width, impl.height, mutex ? "yes" : "no");
     return true;
@@ -651,13 +639,12 @@ void WCVideoLayer::paintToTextureMapper(WebCore::TextureMapper& textureMapper, c
             }
             return;
         }
-        // the player alternates textures for the same frame size, so a new handle only means a
-        // different texture to copy from. the planes are rebuilt only when the size really changes.
+        // a stream that switches rendition hands over a new texture, and the layer used to keep the
+        // first one it opened, then waited on a keyed mutex the player had already moved off, which
+        // froze the picture at the first rendition change on youtube.
         if (impl.pendingHandle != impl.openHandle) {
-            if (!openExternalTexture()) {
-                m_failed = true;
-                return;
-            }
+            releasePlanes();
+            releaseExternalTexture();
         }
         if (!impl.externalTexture && !impl.externalOwned && !openExternalTexture()) {
             m_failed = true;

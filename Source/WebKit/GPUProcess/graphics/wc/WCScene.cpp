@@ -255,13 +255,12 @@ void WCScene::scheduleRepaint()
             SetEvent(static_cast<HANDLE>(m_presentTickEvent));
         return;
     }
-    if (m_repaintScheduled)
+    if (m_repaintScheduled.exchange(true))
         return;
-    m_repaintScheduled = true;
     // the scene and its gl context live on the streaming work queue, not the main thread, a repaint
     // from any other thread fails eglMakeCurrent with EGL_BAD_ACCESS.
     remoteGraphicsStreamWorkQueue().dispatch([this] {
-        m_repaintScheduled = false;
+        m_repaintScheduled.store(false);
         repaintLastFrame();
     });
 }

@@ -83,7 +83,8 @@ private:
 
     LayerMap m_layers;
     bool m_usesOffscreenRendering;
-    bool m_repaintScheduled { false };
+    // set on the caller's thread and cleared on the graphics queue, a plain bool lost requests
+    std::atomic<bool> m_repaintScheduled { false };
     // stage 3 present tick state, only used when WEBKIT_STAGE3_PRESENT_TICK is set
     bool m_presentTickTest { false };
     std::atomic<bool> m_presentTickRunning { false };

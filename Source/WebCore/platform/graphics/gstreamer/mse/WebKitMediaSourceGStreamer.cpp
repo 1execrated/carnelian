@@ -656,6 +656,19 @@ static void webKitMediaSrcLoop(void* userData)
             // Do not propagate NoKey decryption errors downstream, the decryptor should already have emitted an appropriate error message.
             if (!isBufferEncrypted && result != GST_FLOW_CUSTOM_ERROR)
                 GST_ELEMENT_ERROR(stream->source, CORE, PAD, ("Failed to push buffer"), ("gst_pad_push() returned %s", gst_flow_get_name(result)));
+            // the error names the source that gave up, not the element that refused the buffer, and the pad
+            // that refused is the only thing that says which side of the pipeline died.
+            if (FILE* file = fopen("M:/logs/mp-errors.txt", "a")) {
+                auto* peerPad = gst_pad_get_peer(pad);
+                auto* peerParent = peerPad ? GST_PAD_PARENT(peerPad) : nullptr;
+                fprintf(file, "push refused flow=%s pad=%s peer=%s peerParent=%s\n",
+                    gst_flow_get_name(result), GST_PAD_NAME(pad),
+                    peerPad ? GST_PAD_NAME(peerPad) : "none",
+                    peerParent ? GST_OBJECT_NAME(peerParent) : "none");
+                if (peerPad)
+                    gst_object_unref(peerPad);
+                fclose(file);
+            }
         } else if (pushingFirstBuffer) {
             GST_DEBUG_OBJECT(pad, "First buffer on this pad was pushed (ret = %s).", gst_flow_get_name(result));
             dumpPipeline("first-frame-after"_s, stream);

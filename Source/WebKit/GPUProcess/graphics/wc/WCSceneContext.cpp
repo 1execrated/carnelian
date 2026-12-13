@@ -68,8 +68,16 @@ void WCSceneContext::swapBuffers()
     if (!swapIntervalSet) {
         swapIntervalSet = true;
         if (getenv("WEBKIT_EGL_SWAP_INTERVAL_0")) {
-            if (auto display = eglGetCurrentDisplay(); display != EGL_NO_DISPLAY && eglSwapInterval(display, 0) == EGL_TRUE)
-                m_swapInterval = 0;
+            // the display has to come from the shared platform display: eglGetCurrentDisplay() answers no
+            // display on this thread, which is why every earlier run that set this knob ran at interval 1
+            // and nobody could tell.
+            auto& platformDisplay = WebCore::PlatformDisplay::sharedDisplay();
+            EGLDisplay display = platformDisplay.angleEGLDisplay();
+            if (display == EGL_NO_DISPLAY)
+                display = platformDisplay.eglDisplay();
+            // -1 means asked and refused, which is a different fact from the default 1 and has to be visible:
+            // the knob silently doing nothing is what made every earlier "interval 0" run a lie.
+            m_swapInterval = (display != EGL_NO_DISPLAY && eglSwapInterval(display, 0)) ? 0 : -1;
         }
     }
 #endif

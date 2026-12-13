@@ -19,12 +19,17 @@
 
 #if PLATFORM(WIN)
 
+#include <atomic>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <windows.h>
 #include <psapi.h>
+#include <wtf/Lock.h>
 #include <wtf/MainThread.h>
+#include <wtf/Threading.h>
 #include <wtf/MonotonicTime.h>
+#include <wtf/Seconds.h>
 #include <wtf/text/StringBuilder.h>
 #include <wtf/text/WTFString.h>
 #include <wtf/RunLoop.h>
@@ -111,20 +116,61 @@ public:
         , m_logPath(WTF::move(logPath))
         , m_ceilingBytes(ceilingBytes)
         , m_interval(interval)
-        , m_timer(RunLoop::mainSingleton(), "ProcessMemoryAccount"_s, [this] {
-            sample();
-        })
     {
-        m_timer.startRepeating(m_interval);
+        // the process list belongs to the ui process and is only touched on the main thread: read it here, once,
+        // and refresh it from the main thread on every tick.
+        refreshProcessList();
+        // a timer on the main run loop was the first shape of this, and it starved: with a youtube page loading
+        // the ui process sits in nested windows loops, thirty samples produced one line, and a hidden 2160p page
+        // was never sampled at all in 175 s. a watchdog that stops watching exactly when the browser is heavy is
+        // not a watchdog, so the counting happens on its own thread and only the release is posted back.
+        m_thread = Thread::create("ProcessMemoryAccount"_s, [this] {
+            run();
+        });
+    }
+
+    ~Sampler()
+    {
+        m_stopping = true;
+        if (m_thread)
+            m_thread->waitForCompletion();
+    }
+
+    void run()
+    {
+        while (!m_stopping) {
+            sample();
+            callOnMainRunLoop([this] {
+                refreshProcessList();
+            });
+            auto deadline = MonotonicTime::now() + m_interval;
+            while (!m_stopping && MonotonicTime::now() < deadline)
+                sleep(200_ms);
+        }
+    }
+
+    void refreshProcessList()
+    {
+        ASSERT(isMainThread());
+        auto processIDs = m_provider();
+        Locker locker { m_processListLock };
+        m_processIDs = WTF::move(processIDs);
     }
 
     void sample()
     {
-        ASSERT(isMainThread());
         auto logPath = m_logPath.utf8();
         auto file = fopen(reinterpret_cast<const char*>(logPath.data()), "a");
-        if (!file)
+        if (!file) {
+            static int failures = 0;
+            if (failures++ < 5) {
+                if (FILE* diag = fopen("M:/logs/ui-errors.txt", "a")) {
+                    fprintf(diag, "memory account: sample cannot open %s errno=%d\n", reinterpret_cast<const char*>(logPath.data()), errno);
+                    fclose(diag);
+                }
+            }
             return;
+        }
         size_t totalWorkingSet = 0;
         size_t totalPrivateWorkingSet = 0;
         size_t totalCommit = 0;
@@ -148,7 +194,12 @@ public:
         };
 
         addProcessMemory(GetCurrentProcessId());
-        for (auto processID : m_provider())
+        Vector<ProcessID> processIDs;
+        {
+            Locker locker { m_processListLock };
+            processIDs = m_processIDs;
+        }
+        for (auto processID : processIDs)
             addProcessMemory(processID);
 
         // the 1 gb ceiling is summed private working set: total working set counts every process's shared
@@ -169,7 +220,11 @@ public:
             && (m_lastReleaseTime.isNaN() || pressureTime - m_lastReleaseTime > 30_s)) {
             m_lastReleaseTime = pressureTime;
             released = true;
-            m_pressureHandler();
+            // the release touches web process proxies, so it runs where they live.
+            callOnMainRunLoop([this] {
+                if (m_pressureHandler && !m_stopping)
+                    m_pressureHandler();
+            });
         }
 
         fprintf(file, "t=%.0f total_ws=%zu privWS=%zu commit=%zu procs=%u failed=%u over=%d ceiling_mb=%zu released=%d detail=[%s]\n",
@@ -184,12 +239,15 @@ public:
 private:
     ProcessMemoryAccount::ProcessIdentityProvider m_provider;
     ProcessMemoryAccount::PressureHandler m_pressureHandler;
+    Vector<ProcessID> m_processIDs;
+    Lock m_processListLock;
     unsigned m_consecutiveOverCeiling { 0 };
     MonotonicTime m_lastReleaseTime;
     String m_logPath;
     size_t m_ceilingBytes { 0 };
     Seconds m_interval;
-    RunLoop::Timer m_timer;
+    std::atomic<bool> m_stopping { false };
+    RefPtr<Thread> m_thread;
 };
 
 } // namespace
@@ -197,6 +255,14 @@ private:
 void ProcessMemoryAccount::startIfEnabled(ProcessIdentityProvider&& provider, PressureHandler&& pressureHandler)
 {
     auto* logSetting = getenv("WEBKIT_PROCESS_MEMORY_LOG");
+    // a sampler that silently declines to start is indistinguishable from one that starts and finds nothing,
+    // and that cost an afternoon: youtube never produced a line while example.com did, from the same shell.
+    if (FILE* file = fopen("M:/logs/ui-errors.txt", "a")) {
+        fprintf(file, "memory account: start log=%s limit=%s\n", logSetting && *logSetting ? logSetting : "(unset)",
+            getenv("WEBKIT_PROCESS_MEMORY_LIMIT_MB") ? getenv("WEBKIT_PROCESS_MEMORY_LIMIT_MB") : "(unset)");
+        fprintf(file, " thread=%lu main=%d\n", (unsigned long)GetCurrentThreadId(), isMainThread());
+        fclose(file);
+    }
     if (!logSetting || !*logSetting)
         return;
     auto path = String::fromUTF8(logSetting);
@@ -207,8 +273,14 @@ void ProcessMemoryAccount::startIfEnabled(ProcessIdentityProvider&& provider, Pr
     if (auto* limitSetting = getenv("WEBKIT_PROCESS_MEMORY_LIMIT_MB"))
         ceilingBytes = static_cast<size_t>(atoi(limitSetting)) * 1024 * 1024;
 
-    static Sampler* sampler = new Sampler(WTF::move(provider), WTF::move(pressureHandler), WTF::move(path), ceilingBytes, 15_s);
-    UNUSED_PARAM(sampler);
+    // the pool is created before the main run loop is running on some launches, and a timer started on a run
+    // loop that is not turning yet never fires: youtube produced no sample at all while example.com produced
+    // them from the same shell. dispatch instead of constructing here, so the sampler is born on a loop that
+    // is already turning.
+    callOnMainRunLoop([provider = WTF::move(provider), pressureHandler = WTF::move(pressureHandler), path = WTF::move(path), ceilingBytes]() mutable {
+        static Sampler* sampler = new Sampler(WTF::move(provider), WTF::move(pressureHandler), WTF::move(path), ceilingBytes, 15_s);
+        UNUSED_PARAM(sampler);
+    });
 }
 
 void ProcessMemoryAccount::stop()

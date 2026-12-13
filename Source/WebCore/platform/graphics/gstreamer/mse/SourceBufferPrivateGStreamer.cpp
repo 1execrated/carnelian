@@ -404,6 +404,10 @@ size_t SourceBufferPrivateGStreamer::platformMaximumBufferSize() const
 #if PLATFORM(WIN)
         // 64 mb of video is about a minute of 1080p and well under a minute of live latency budget,
         // audio and text are small. overridable with MSE_MAX_BUFFER_SIZE like wpe.
+        //
+        // raising this to 160 mb for 4k was tried on 2026.12.13 and did not help: no QuotaExceeded was logged,
+        // and the run that failed at 62 s failed at 41 s with the bigger budget while summed private memory
+        // read 2415 mb. the cap is not what stops youtube at 2160p, and spending memory on it is not free.
         if (!maxBufferSizeVideo)
             maxBufferSizeVideo = 64 * 1024 * 1024;
         if (!maxBufferSizeAudio)

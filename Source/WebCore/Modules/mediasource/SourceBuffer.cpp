@@ -614,6 +614,17 @@ ExceptionOr<void> SourceBuffer::appendBufferInternal(std::span<const uint8_t> da
     // 5. If the buffer full flag equals true, then throw a QuotaExceededError exception and abort these step.
     if (bufferFull) {
         ERROR_LOG(LOGIDENTIFIER, "buffer full, failing with ExceptionCode::QuotaExceededError error");
+        // the page reacts to this by retrying a few times and then giving up with its own error overlay, and
+        // until now nothing on this side said which append failed or against what limit. a 4k stream reaches
+        // the video budget in tens of seconds, so this line is the one that explains "the video stopped and
+        // every log was clean".
+        if (FILE* file = fopen("M:/logs/mp-errors.txt", "a")) {
+            fprintf(file, "sourcebuffer full: append=%zu buffered=%s maximum=%llu currentTime=%.2f\n",
+                data.size(), m_buffered->ranges().toString().utf8().data(),
+                static_cast<unsigned long long>(maximumBufferSize()),
+                protect(source)->currentTime().toDouble());
+            fclose(file);
+        }
         return Exception { ExceptionCode::QuotaExceededError };
     }
 

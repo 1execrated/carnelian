@@ -300,8 +300,17 @@ struct MediaPlayerPrivateGStreamer::WCVideoFrameBridge {
             auto waited = (WTF::MonotonicTime::now() - acquireStart).milliseconds();
             if (waited > 5 || !(m_acquireBusyCount++ % 120))
                 stage2BridgeLog("acquire busy count=%u waited=%.1f ms calls=%u ok=%u hr=0x%08lx\n", m_acquireBusyCount, waited, m_callCount, m_pushCount, static_cast<unsigned long>(acquireResult));
+            // a compositor parked in its own paint holds the mutex and never lets go, so waiting again
+            // only costs frames. hand it a different texture instead: the layer reopens on the new
+            // handle and the stream keeps moving even while the old one is stuck.
+            if (++m_consecutiveAcquireFails >= 4) {
+                stage2BridgeLog("bridge retexture after %u refused acquires\n", m_consecutiveAcquireFails);
+                m_consecutiveAcquireFails = 0;
+                reset();
+            }
             return false;
         }
+        m_consecutiveAcquireFails = 0;
         auto copyStart = WTF::MonotonicTime::now();
         context->CopySubresourceRegion(sharedTexture, 0, 0, 0, 0, source, subresource, nullptr);
         auto copyDone = WTF::MonotonicTime::now();
@@ -322,6 +331,7 @@ struct MediaPlayerPrivateGStreamer::WCVideoFrameBridge {
     IDXGIKeyedMutex* keyedMutex { nullptr };
     HANDLE sharedHandle { nullptr };
     unsigned m_acquireBusyCount { 0 };
+    unsigned m_consecutiveAcquireFails { 0 };
     unsigned m_pushCount { 0 };
     unsigned m_callCount { 0 };
     uint32_t width { 0 };

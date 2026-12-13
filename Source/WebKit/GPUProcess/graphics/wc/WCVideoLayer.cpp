@@ -117,6 +117,11 @@ struct WCVideoLayer::Impl {
     unsigned externalPaintCount { 0 };
     unsigned externalMissCount { 0 };
     unsigned externalReopenCount { 0 };
+    // an acquire with no release on this side leaves the key held by this device, which refuses the writer
+    // forever while this side keeps working, so the counts decide who is holding a slot that a wedge froze.
+    unsigned externalAcquireCount { 0 };
+    unsigned externalReleaseCount { 0 };
+    unsigned externalReleaseFails { 0 };
     bool haveFirstMiss { false };
     MonotonicTime firstMissTime;
     MonotonicTime lastReopenTime;
@@ -747,6 +752,8 @@ void WCVideoLayer::paintToTextureMapper(WebCore::TextureMapper& textureMapper, c
         if (impl.externalMutex && !mutexFree) {
             acquireResult = impl.externalMutex->AcquireSync(1, 0);
             handoff = acquireResult == S_OK;
+            if (handoff)
+                ++impl.externalAcquireCount;
             if (!handoff && (impl.externalMissCount < 4 || !(impl.externalMissCount % 240)))
                 externalSourceLog("compositor acquire miss hr=0x%08lx count=%u\n", static_cast<unsigned long>(acquireResult), impl.externalMissCount);
         }
@@ -812,13 +819,19 @@ void WCVideoLayer::paintToTextureMapper(WebCore::TextureMapper& textureMapper, c
             releasePlanes();
             auto b = MonotonicTime::now();
             impl.context->CopySubresourceRegion(impl.twin, 0, 0, 0, 0, impl.externalTexture, 0, nullptr);
-            impl.context->Flush();
             auto c = MonotonicTime::now();
             if (impl.externalMutex) {
+                // release before the flush: the keyed mutex orders the copy against the writer on the gpu, so
+                // the flush is not needed for correctness, and holding the key across it costs the writer every
+                // frame this submit waits for. measured with the flush inside the hold: 318 refusals of 437.
                 HRESULT readerReleaseResult = impl.externalMutex->ReleaseSync(0);
-                if (FAILED(readerReleaseResult))
+                ++impl.externalReleaseCount;
+                if (FAILED(readerReleaseResult)) {
+                    ++impl.externalReleaseFails;
                     externalSourceLog("compositor release failed hr=0x%08lx\n", static_cast<unsigned long>(readerReleaseResult));
+                }
             }
+            impl.context->Flush();
             auto d = MonotonicTime::now();
             holdMs = (d - holdStart).milliseconds();
             if (!bindPlanes()) {
@@ -875,8 +888,8 @@ void WCVideoLayer::paintToTextureMapper(WebCore::TextureMapper& textureMapper, c
             return;
         }
         if (impl.externalPaintCount <= 5 || !(impl.externalPaintCount % 30))
-            externalSourceLog("paint %u handoff=%d misses=%u copycount=%u hold=%.2f ms release=%.2f upload=%.2f unlock=%.2f bind=%.2f planes=%d seq=%u\n", impl.externalPaintCount,
-                handoff ? 1 : 0, impl.externalMissCount, m_copyCount, holdMs, releaseMs, uploadMs, unlockMs, bindMs, impl.planesBound ? 1 : 0, impl.externalSequence);
+            externalSourceLog("paint %u handoff=%d misses=%u copycount=%u hold=%.2f ms release=%.2f upload=%.2f unlock=%.2f bind=%.2f planes=%d seq=%u acq=%u rel=%u relFail=%u device=%p\n", impl.externalPaintCount,
+                handoff ? 1 : 0, impl.externalMissCount, m_copyCount, holdMs, releaseMs, uploadMs, unlockMs, bindMs, impl.planesBound ? 1 : 0, impl.externalSequence, impl.externalAcquireCount, impl.externalReleaseCount, impl.externalReleaseFails, (void*)impl.device);
         auto copyTime = impl.copyTimes.isEmpty() ? 0.0 : impl.copyTimes.last();
         if (impl.copyTimes.size() >= 120) {
             auto copyTimes = impl.copyTimes;

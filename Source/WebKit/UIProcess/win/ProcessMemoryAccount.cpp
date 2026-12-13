@@ -105,10 +105,10 @@ std::optional<ProcessMemory> memoryForProcess(ProcessID processID)
 
 class Sampler {
 public:
-    Sampler(ProcessMemoryAccount::ProcessIdentityProvider&& provider, String&& logPath, size_t ceilingWorkingSetBytes, Seconds interval)
+    Sampler(ProcessMemoryAccount::ProcessIdentityProvider&& provider, String&& logPath, size_t ceilingBytes, Seconds interval)
         : m_provider(WTF::move(provider))
         , m_logPath(WTF::move(logPath))
-        , m_ceilingWorkingSetBytes(ceilingWorkingSetBytes)
+        , m_ceilingBytes(ceilingBytes)
         , m_interval(interval)
         , m_timer(RunLoop::mainSingleton(), "ProcessMemoryAccount"_s, [this] {
             sample();
@@ -143,18 +143,20 @@ public:
             processCount++;
             if (!detail.isEmpty())
                 detail.append(' ');
-            detail.append(processID, '/', counters->workingSet / (1024 * 1024));
+            detail.append(processID, '/', counters->privateWorkingSet / (1024 * 1024));
         };
 
         addProcessMemory(GetCurrentProcessId());
         for (auto processID : m_provider())
             addProcessMemory(processID);
 
-        bool overCeiling = m_ceilingWorkingSetBytes && totalWorkingSet > m_ceilingWorkingSetBytes;
+        // the 1 gb ceiling is summed private working set: total working set counts every process's shared
+        // pages again and reads a browser holding 640 mb of its own as over budget.
+        bool overCeiling = m_ceilingBytes && totalPrivateWorkingSet > m_ceilingBytes;
         fprintf(file, "t=%.0f total_ws=%zu privWS=%zu commit=%zu procs=%u failed=%u over=%d ceiling_mb=%zu detail=[%s]\n",
             MonotonicTime::now().secondsSinceEpoch().milliseconds() / 1000.0,
             totalWorkingSet / (1024 * 1024), totalPrivateWorkingSet / (1024 * 1024),
-            totalCommit / (1024 * 1024), processCount, failureCount, overCeiling ? 1 : 0, m_ceilingWorkingSetBytes / (1024 * 1024),
+            totalCommit / (1024 * 1024), processCount, failureCount, overCeiling ? 1 : 0, m_ceilingBytes / (1024 * 1024),
             reinterpret_cast<const char*>(detail.toString().utf8().data()));
         fclose(file);
     }
@@ -162,7 +164,7 @@ public:
 private:
     ProcessMemoryAccount::ProcessIdentityProvider m_provider;
     String m_logPath;
-    size_t m_ceilingWorkingSetBytes { 0 };
+    size_t m_ceilingBytes { 0 };
     Seconds m_interval;
     RunLoop::Timer m_timer;
 };

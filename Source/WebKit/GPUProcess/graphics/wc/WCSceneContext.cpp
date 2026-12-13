@@ -62,12 +62,14 @@ std::unique_ptr<WebCore::TextureMapper> WCSceneContext::createTextureMapper()
 void WCSceneContext::swapBuffers()
 {
 #if PLATFORM(WIN)
-    // measurement knob, the desktop present path blocks eglSwapBuffers when nothing else drives
-    // frames, a vsync of 0 makes it return immediately so static pages can be measured.
+    // the desktop present path here waits three refresh periods per swap at interval 1, which on a 100 hz
+    // panel is 30.9 presents a second and 15.5 video copies a second while the player is pushing 60. a
+    // closing window is not worth half the frame rate, so 0 is the default and WEBKIT_EGL_SWAP_INTERVAL_1
+    // asks for vsync back.
     static bool swapIntervalSet = false;
     if (!swapIntervalSet) {
         swapIntervalSet = true;
-        if (getenv("WEBKIT_EGL_SWAP_INTERVAL_0")) {
+        if (!getenv("WEBKIT_EGL_SWAP_INTERVAL_1")) {
             // the display has to come from the shared platform display: eglGetCurrentDisplay() answers no
             // display on this thread, which is why every earlier run that set this knob ran at interval 1
             // and nobody could tell.

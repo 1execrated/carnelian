@@ -272,6 +272,22 @@ static double s_updateContextTotalMs = 0;
 static double s_updateContextMaxMs = 0;
 static double s_updateRestTotalMs = 0;
 static double s_updateRestMaxMs = 0;
+// and the rest split again, because a body that does a millisecond of work cannot take forty on its own.
+static double s_updateReleaseTotalMs = 0;
+static double s_updateReleaseMaxMs = 0;
+static double s_updateLayersTotalMs = 0;
+static double s_updateLayersMaxMs = 0;
+static double s_updatePaintTotalMs = 0;
+static double s_updatePaintMaxMs = 0;
+static double s_updateSwapTotalMs = 0;
+static double s_updateSwapMaxMs = 0;
+static double s_updateTailTotalMs = 0;
+static double s_updateTailMaxMs = 0;
+// stage marks for the update in flight, read and cleared by the timer above.
+static double s_lastReleaseMs = 0;
+static double s_lastLayersMs = 0;
+static double s_lastPaintMs = 0;
+static double s_lastSwapMs = 0;
 
 static unsigned s_repaintRequests = 0;
 // how long a dispatch waits before it runs: the difference between the rate repaints are asked for and the
@@ -426,7 +442,7 @@ void WCScene::repaintLastFrame()
             primaryDisplayInfo(panelSize, panelHz);
             static const char* panelLabel = getenv("WEBKIT_PRESENT_PANEL");
             if (FILE* file = fopen("M:/logs/scene-repaints.txt", "a")) {
-                fprintf(file, "present n=%u rate=%.1f/s interval=%d panel=%s(box) %dx%d @%.0f hz | req=%u dropped=%u ran=%u | updates=%u %.1f/%.1f/%.1f ms total/max/last | dispatch=%u %.1f/%.1f ms avg/max | ctx=%.1f/%.1f rest=%.1f/%.1f ms avg/max | total p50=%.2f p90=%.2f | paint p50=%.2f | swap p50=%.2f p90=%.2f max=%.2f\n",
+                fprintf(file, "present n=%u rate=%.1f/s interval=%d panel=%s(box) %dx%d @%.0f hz | req=%u dropped=%u ran=%u | updates=%u %.1f/%.1f/%.1f ms total/max/last | dispatch=%u %.1f/%.1f ms avg/max | ctx=%.1f/%.1f rest=%.1f/%.1f ms avg/max | split rel=%.1f lyr=%.1f pnt=%.1f swp=%.1f tail=%.1f ms avg | total p50=%.2f p90=%.2f | paint p50=%.2f | swap p50=%.2f p90=%.2f max=%.2f\n",
                     static_cast<unsigned>(s_repaintCount), presentsPerSecond, m_context->swapInterval(),
                     panelLabel ? panelLabel : "primary", panelSize.width(), panelSize.height(), panelHz,
                     s_repaintRequests, s_repaintDropped, s_repaintsRan,
@@ -434,6 +450,11 @@ void WCScene::repaintLastFrame()
                     s_dispatchCount, s_dispatchCount ? s_dispatchTotalMs / s_dispatchCount : 0.0, s_dispatchMaxMs,
                     s_updateCount ? s_updateContextTotalMs / s_updateCount : 0.0, s_updateContextMaxMs,
                     s_updateCount ? s_updateRestTotalMs / s_updateCount : 0.0, s_updateRestMaxMs,
+                    s_updateCount ? s_updateReleaseTotalMs / s_updateCount : 0.0,
+                    s_updateCount ? s_updateLayersTotalMs / s_updateCount : 0.0,
+                    s_updateCount ? s_updatePaintTotalMs / s_updateCount : 0.0,
+                    s_updateCount ? s_updateSwapTotalMs / s_updateCount : 0.0,
+                    s_updateCount ? s_updateTailTotalMs / s_updateCount : 0.0,
                     at(samples, 0.50), at(samples, 0.90),
                     at(paints, 0.50), at(swaps, 0.50), at(swaps, 0.90), swaps.last());
                 fclose(file);
@@ -455,6 +476,14 @@ std::optional<UpdateInfo> WCScene::update(WCUpdateInfo&& update)
         {
             auto elapsed = (MonotonicTime::now() - started).milliseconds();
             auto rest = elapsed - s_lastContextMs;
+            // the rest is not one thing: an update releases dead textures, walks the layer changes and their
+            // animations, paints, then swaps, and 40 ms in a body that does a millisecond of work means one
+            // of the stages is waiting. every stage is timed here so the wait has a name.
+            auto release = s_lastReleaseMs;
+            auto layers = s_lastLayersMs;
+            auto paint = s_lastPaintMs;
+            auto swap = s_lastSwapMs;
+            auto tail = rest - release - layers - paint - swap;
             ++s_updateCount;
             s_updateLastMs = elapsed;
             s_updateTotalMs += elapsed;
@@ -463,6 +492,17 @@ std::optional<UpdateInfo> WCScene::update(WCUpdateInfo&& update)
             s_updateContextMaxMs = std::max(s_updateContextMaxMs, s_lastContextMs);
             s_updateRestTotalMs += rest;
             s_updateRestMaxMs = std::max(s_updateRestMaxMs, rest);
+            s_updateReleaseTotalMs += release;
+            s_updateReleaseMaxMs = std::max(s_updateReleaseMaxMs, release);
+            s_updateLayersTotalMs += layers;
+            s_updateLayersMaxMs = std::max(s_updateLayersMaxMs, layers);
+            s_updatePaintTotalMs += paint;
+            s_updatePaintMaxMs = std::max(s_updatePaintMaxMs, paint);
+            s_updateSwapTotalMs += swap;
+            s_updateSwapMaxMs = std::max(s_updateSwapMaxMs, swap);
+            s_updateTailTotalMs += tail;
+            s_updateTailMaxMs = std::max(s_updateTailMaxMs, tail);
+            s_lastReleaseMs = s_lastLayersMs = s_lastPaintMs = s_lastSwapMs = 0;
         }
     } updateTimer { updateStarted };
     auto contextStarted = MonotonicTime::now();
@@ -476,8 +516,10 @@ std::optional<UpdateInfo> WCScene::update(WCUpdateInfo&& update)
     // releasing unused textures on the queue that presents frames is the suspect for the 36 ms an update costs:
     // WEBKIT_NO_TEXTURE_RELEASE skips it so the cost can be attributed instead of assumed.
     static const bool skipTextureRelease = getenv("WEBKIT_NO_TEXTURE_RELEASE");
+    auto releaseStarted = MonotonicTime::now();
     if (!skipTextureRelease)
         m_textureMapper->releaseUnusedTexturesNow();
+    s_lastReleaseMs = (MonotonicTime::now() - releaseStarted).milliseconds();
 
     for (auto id : update.addedLayers) {
         auto layer = makeUnique<Layer>(*this);
@@ -630,6 +672,7 @@ std::optional<UpdateInfo> WCScene::update(WCUpdateInfo&& update)
 
     auto rootLayer = &m_layers.get(*update.rootLayer)->texmapLayer;
     rootLayer->applyAnimationsRecursively(MonotonicTime::now());
+    s_lastLayersMs = (MonotonicTime::now() - updateStarted).milliseconds() - s_lastContextMs - s_lastReleaseMs;
 
     m_hasFrameState = true;
     m_lastViewport = update.viewport;
@@ -691,6 +734,7 @@ std::optional<UpdateInfo> WCScene::update(WCUpdateInfo&& update)
     m_textureMapper->endPainting();
 #if USE(GSTREAMER)
     paintMilliseconds = (MonotonicTime::now() - paintStart).milliseconds();
+    s_lastPaintMs = paintMilliseconds;
     if (m_gpuFinishTest) {
         // a present that waits on the desktop compositor is not the compositor's own cost, this
         // measures how long the driver actually needs for the frame, the number the gate wants.
@@ -721,6 +765,7 @@ std::optional<UpdateInfo> WCScene::update(WCUpdateInfo&& update)
         m_context->swapBuffers();
 #if USE(GSTREAMER)
         swapMilliseconds = (MonotonicTime::now() - swapStart).milliseconds();
+        s_lastSwapMs = swapMilliseconds;
 #endif
     }
 #if USE(GSTREAMER)

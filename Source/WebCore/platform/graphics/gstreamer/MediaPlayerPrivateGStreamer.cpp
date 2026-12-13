@@ -292,10 +292,11 @@ struct MediaPlayerPrivateGStreamer::WCVideoFrameBridge {
             return value ? static_cast<DWORD>(atoi(value)) : 0;
         }();
         auto acquireStart = WTF::MonotonicTime::now();
-        if (keyedMutex->AcquireSync(0, acquireTimeoutMs) != S_OK) {
+        HRESULT acquireResult = keyedMutex->AcquireSync(0, acquireTimeoutMs);
+        if (acquireResult != S_OK) {
             auto waited = (WTF::MonotonicTime::now() - acquireStart).milliseconds();
             if (waited > 5 || !(m_acquireBusyCount++ % 120))
-                stage2BridgeLog("acquire busy count=%u waited=%.1f ms calls=%u ok=%u\n", m_acquireBusyCount, waited, m_callCount, m_pushCount);
+                stage2BridgeLog("acquire busy count=%u waited=%.1f ms calls=%u ok=%u hr=0x%08lx\n", m_acquireBusyCount, waited, m_callCount, m_pushCount, static_cast<unsigned long>(acquireResult));
             return false;
         }
         auto copyStart = WTF::MonotonicTime::now();

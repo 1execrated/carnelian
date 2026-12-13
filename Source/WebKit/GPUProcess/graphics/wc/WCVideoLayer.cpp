@@ -114,6 +114,7 @@ struct WCVideoLayer::Impl {
     uint32_t lastPaintedSequence { 0 };
     ID3D11Texture2D* externalTexture { nullptr };
     IDXGIKeyedMutex* externalMutex { nullptr };
+    uint64_t openHandle { 0 };
 
     PFNEGLCREATEPBUFFERFROMCLIENTBUFFERPROC_LOCAL createPbuffer { nullptr };
 
@@ -338,6 +339,26 @@ bool WCVideoLayer::ensureSyntheticSource()
     return true;
 }
 
+void WCVideoLayer::releaseExternalTexture()
+{
+    auto& impl = *m_impl;
+    if (impl.externalTexture) {
+        impl.externalTexture->Release();
+        impl.externalTexture = nullptr;
+    }
+    if (impl.externalMutex) {
+        impl.externalMutex->Release();
+        impl.externalMutex = nullptr;
+    }
+    if (impl.twin) {
+        impl.twin->Release();
+        impl.twin = nullptr;
+    }
+    impl.externalOwned = false;
+    impl.openHandle = 0;
+    impl.planesStale = true;
+}
+
 bool WCVideoLayer::openExternalTexture()
 {
     auto& impl = *m_impl;
@@ -383,6 +404,7 @@ bool WCVideoLayer::openExternalTexture()
     impl.externalMutex = mutex;
     impl.width = sourceDesc.Width;
     impl.height = sourceDesc.Height;
+    impl.openHandle = impl.pendingHandle;
     WTFLogAlways("WCVideoLayer: external %ux%u nv12 shared texture ready, keyed mutex %s", impl.width, impl.height, mutex ? "yes" : "no");
     return true;
 }
@@ -458,6 +480,7 @@ void* WCVideoLayer::createOwnedSharedTexture(const WebCore::IntSize& size)
     impl.height = desc.Height;
     impl.externalMode = true;
     impl.pendingHandle = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(sharedHandle));
+    impl.openHandle = impl.pendingHandle;
     externalSourceLog("gpu owned shared texture %ux%u handle=%llu mutex=%d\n", impl.width, impl.height,
         static_cast<unsigned long long>(impl.pendingHandle), mutex ? 1 : 0);
     return sharedHandle;
@@ -616,6 +639,13 @@ void WCVideoLayer::paintToTextureMapper(WebCore::TextureMapper& textureMapper, c
             }
             return;
         }
+        // a stream that switches rendition hands over a new texture, and the layer used to keep the
+        // first one it opened, then waited on a keyed mutex the player had already moved off, which
+        // froze the picture at the first rendition change on youtube.
+        if (impl.pendingHandle != impl.openHandle) {
+            releasePlanes();
+            releaseExternalTexture();
+        }
         if (!impl.externalTexture && !impl.externalOwned && !openExternalTexture()) {
             m_failed = true;
             return;
@@ -623,7 +653,14 @@ void WCVideoLayer::paintToTextureMapper(WebCore::TextureMapper& textureMapper, c
 
         impl.externalPaintCount++;
         auto copyStart = MonotonicTime::now();
-        bool handoff = !impl.externalMutex || impl.externalMutex->AcquireSync(1, 0) == S_OK;
+        HRESULT acquireResult = S_OK;
+        bool handoff = true;
+        if (impl.externalMutex) {
+            acquireResult = impl.externalMutex->AcquireSync(1, 0);
+            handoff = acquireResult == S_OK;
+            if (!handoff && (impl.externalMissCount < 4 || !(impl.externalMissCount % 240)))
+                externalSourceLog("compositor acquire miss hr=0x%08lx count=%u\n", static_cast<unsigned long>(acquireResult), impl.externalMissCount);
+        }
         if (!handoff) {
             impl.externalMissCount++;
             // the web process cannot tell the compositor that a frame is waiting, it only asks for a

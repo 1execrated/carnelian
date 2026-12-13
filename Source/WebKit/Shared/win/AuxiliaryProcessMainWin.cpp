@@ -29,6 +29,7 @@
 #include <JavaScriptCore/ExecutableAllocator.h>
 #include <cstdlib>
 #include <cstring>
+#include <dbghelp.h>
 #include <windows.h>
 #include <wtf/text/StringToIntegerConversion.h>
 #include <wtf/win/WTFCRTDebug.h>
@@ -36,6 +37,84 @@
 namespace WebKit {
 
 AuxiliaryProcessMainCommon::AuxiliaryProcessMainCommon() = default;
+
+static LONG WINAPI childCrashLogFilter(EXCEPTION_POINTERS* info)
+{
+    static unsigned logged = 0;
+    if (logged >= 4 || !info || !info->ExceptionRecord)
+        return EXCEPTION_CONTINUE_SEARCH;
+
+    switch (info->ExceptionRecord->ExceptionCode) {
+    case 0x406D1388: // thread name, raised by every thread that sets one
+    case 0xE06D7363: // c++ exception
+    case 0x40080201: // winrt originate error
+    case 0x40010006: // output debug string forwarded as an exception
+    case 0xC000013A: // control-c exit
+        return EXCEPTION_CONTINUE_SEARCH;
+    default:
+        break;
+    }
+    logged++;
+
+    const char* prefix = getenv("WEBKIT_CHILD_CRASH_LOG");
+    if (!prefix || !*prefix)
+        return EXCEPTION_CONTINUE_SEARCH;
+
+    char filePath[512];
+    wsprintfA(filePath, "%s.%lu.txt", prefix, static_cast<unsigned long>(::GetCurrentProcessId()));
+    FILE* file = fopen(filePath, "a");
+    if (!file)
+        return EXCEPTION_CONTINUE_SEARCH;
+
+    auto* record = info->ExceptionRecord;
+    fprintf(file, "exception %08lx at %p in thread %lu\n", static_cast<unsigned long>(record->ExceptionCode), record->ExceptionAddress, static_cast<unsigned long>(::GetCurrentThreadId()));
+    for (DWORD i = 0; i < record->NumberParameters && i < 4; i++)
+        fprintf(file, "  parameter %lu %p\n", static_cast<unsigned long>(i), reinterpret_cast<void*>(record->ExceptionInformation[i]));
+
+    void* frames[48];
+    USHORT count = RtlCaptureStackBackTrace(0, 48, frames, nullptr);
+
+    HMODULE dbghelp = ::LoadLibraryW(L"dbghelp.dll");
+    using SymSetOptionsFn = DWORD(WINAPI*)(DWORD);
+    using SymInitializeFn = BOOL(WINAPI*)(HANDLE, PCSTR, BOOL);
+    using SymFromAddrFn = BOOL(WINAPI*)(HANDLE, DWORD64, DWORD64*, PSYMBOL_INFO);
+    using SymGetLineFromAddrFn = BOOL(WINAPI*)(HANDLE, DWORD64, DWORD*, PIMAGEHLP_LINE64);
+    auto setOptions = dbghelp ? reinterpret_cast<SymSetOptionsFn>(::GetProcAddress(dbghelp, "SymSetOptions")) : nullptr;
+    auto initialize = dbghelp ? reinterpret_cast<SymInitializeFn>(::GetProcAddress(dbghelp, "SymInitialize")) : nullptr;
+    auto fromAddr = dbghelp ? reinterpret_cast<SymFromAddrFn>(::GetProcAddress(dbghelp, "SymFromAddr")) : nullptr;
+    auto lineFromAddr = dbghelp ? reinterpret_cast<SymGetLineFromAddrFn>(::GetProcAddress(dbghelp, "SymGetLineFromAddr64")) : nullptr;
+
+    char modulePath[MAX_PATH] = { 0 };
+    ::GetModuleFileNameA(nullptr, modulePath, MAX_PATH);
+    if (char* slash = strrchr(modulePath, '\\'))
+        *slash = 0;
+
+    bool haveSymbols = setOptions && initialize && fromAddr && setOptions(SYMOPT_LOAD_LINES | SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS) && initialize(::GetCurrentProcess(), modulePath, TRUE);
+
+    for (USHORT i = 0; i < count; i++) {
+        char symbolText[512] = "?";
+        char lineText[512] = "";
+        if (haveSymbols) {
+            char buffer[sizeof(SYMBOL_INFO) + 512];
+            auto* symbol = reinterpret_cast<SYMBOL_INFO*>(buffer);
+            memset(symbol, 0, sizeof buffer);
+            symbol->SizeOfStruct = sizeof(SYMBOL_INFO);
+            symbol->MaxNameLen = 500;
+            DWORD64 displacement = 0;
+            if (fromAddr(::GetCurrentProcess(), reinterpret_cast<DWORD64>(frames[i]), &displacement, symbol))
+                snprintf(symbolText, sizeof symbolText, "%s+0x%llx", symbol->Name, static_cast<unsigned long long>(displacement));
+            IMAGEHLP_LINE64 line = { };
+            line.SizeOfStruct = sizeof line;
+            DWORD lineDisplacement = 0;
+            if (lineFromAddr && lineFromAddr(::GetCurrentProcess(), reinterpret_cast<DWORD64>(frames[i]), &lineDisplacement, &line))
+                snprintf(lineText, sizeof lineText, "%s:%lu", line.FileName, static_cast<unsigned long>(line.LineNumber));
+        }
+        fprintf(file, "  #%02u %p %s %s\n", i, frames[i], symbolText, lineText);
+    }
+    fflush(file);
+    fclose(file);
+    return EXCEPTION_CONTINUE_SEARCH;
+}
 
 static LONG WINAPI childCrashDumpFilter(EXCEPTION_POINTERS*)
 {
@@ -63,6 +142,9 @@ void AuxiliaryProcess::platformInitialize(const AuxiliaryProcessInitializationPa
 
     if (getenv("WEBKIT_CHILD_CRASH_DUMP"))
         ::SetUnhandledExceptionFilter(childCrashDumpFilter);
+
+    if (getenv("WEBKIT_CHILD_CRASH_LOG"))
+        ::AddVectoredExceptionHandler(1, childCrashLogFilter);
 
     // fail closed, with containment requested a child that is not in any job object must not run free
     if (!getenv("WEBKIT_NO_PROCESS_JOB")) {

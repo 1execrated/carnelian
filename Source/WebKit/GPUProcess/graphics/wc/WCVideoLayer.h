@@ -59,6 +59,7 @@ private:
     bool ensureCompositorResources();
     bool ensureSyntheticSource();
     bool openExternalTexture();
+    void releaseExternalTexture();
     void destroySyntheticSource();
     void releasePlanes();
     void destroyPlanes();

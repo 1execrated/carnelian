@@ -2372,6 +2372,11 @@ String convertEnumerationToString(MediaPlayer::ViewportVisibility enumerationVal
 
 String MediaPlayer::lastErrorMessage() const
 {
+    // m_lastErrorMessage is only filled by networkStateChanged, so a page asking for the reason after a load
+    // failed before that call got an empty string and showed an error with no reason at all. the engine that
+    // failed knows the text, so ask it directly before falling back to the last state change.
+    if (m_lastErrorMessage.isEmpty() && m_private)
+        return m_private->errorMessage();
     return m_lastErrorMessage;
 }
 

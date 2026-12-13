@@ -3112,9 +3112,12 @@ void HTMLMediaElement::noneSupported()
     // 6.1 - Set the error attribute to a new MediaError object whose code attribute is set to
     // MEDIA_ERR_SRC_NOT_SUPPORTED.
     RefPtr player = m_player;
-    m_error = player
-        ? MediaError::create(MediaError::MEDIA_ERR_SRC_NOT_SUPPORTED, player->lastErrorMessage())
-        : MediaError::create(MediaError::MEDIA_ERR_SRC_NOT_SUPPORTED, "Unsupported source type"_s);
+    // a media error with no message is the silence this whole path exists to remove: the element knows only
+    // that nothing played, so at minimum say that, and say the engine's own words when it has them.
+    String message = player ? player->lastErrorMessage() : String { };
+    if (message.isEmpty())
+        message = "Unsupported source type"_s;
+    m_error = MediaError::create(MediaError::MEDIA_ERR_SRC_NOT_SUPPORTED, WTF::move(message));
 
     // 6.2 - Forget the media element's media-resource-specific text tracks.
     forgetResourceSpecificTracks();

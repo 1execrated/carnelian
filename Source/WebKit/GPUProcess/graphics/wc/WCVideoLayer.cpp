@@ -34,6 +34,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <wtf/MonotonicTime.h>
+#include <wtf/Scope.h>
 #include <wtf/TZoneMallocInlines.h>
 #include <wtf/Vector.h>
 
@@ -614,6 +615,19 @@ bool WCVideoLayer::bindPlanes()
 void WCVideoLayer::paintToTextureMapper(WebCore::TextureMapper& textureMapper, const WebCore::FloatRect& targetRect, const WebCore::TransformationMatrix& modelViewMatrix, float opacity)
 {
     ++m_paintEntries;
+    // the whole call, not just the copy: if this is a millisecond while the scene repaints five times a
+    // second, the cost is outside the video layer and no amount of handoff tuning will move it.
+    auto paintCallStart = MonotonicTime::now();
+    auto paintCallTimer = makeScopeExit([this, paintCallStart] {
+        auto elapsed = (MonotonicTime::now() - paintCallStart).milliseconds();
+        if (!(m_paintEntries % 30))
+            externalSourceLog("paint out %u took=%.2f ms\n", m_paintEntries, elapsed);
+    });
+    // entries and completions are logged separately: a paint that goes in and never comes out is a hung copy
+    // in this process, which starves the writer exactly like a lost wakeup does and reads the same from outside.
+    if (!(m_paintEntries % 30))
+        externalSourceLog("paint in %u handle=%llu\n", m_paintEntries,
+            static_cast<unsigned long long>(m_impl->openHandle));
     if (m_paintEntries <= 5 || !(m_paintEntries % 300))
         externalSourceLog("paint entry %u failed=%d init=%d external=%d handle=%llu\n", m_paintEntries,
             m_failed ? 1 : 0, m_initialized ? 1 : 0, m_impl->externalMode ? 1 : 0,
@@ -734,8 +748,11 @@ void WCVideoLayer::paintToTextureMapper(WebCore::TextureMapper& textureMapper, c
             impl.context->CopySubresourceRegion(impl.twin, 0, 0, 0, 0, impl.externalTexture, 0, nullptr);
             impl.context->Flush();
             auto c = MonotonicTime::now();
-            if (impl.externalMutex)
-                impl.externalMutex->ReleaseSync(0);
+            if (impl.externalMutex) {
+                HRESULT readerReleaseResult = impl.externalMutex->ReleaseSync(0);
+                if (FAILED(readerReleaseResult))
+                    externalSourceLog("compositor release failed hr=0x%08lx\n", static_cast<unsigned long>(readerReleaseResult));
+            }
             auto d = MonotonicTime::now();
             holdMs = (d - holdStart).milliseconds();
             if (!bindPlanes()) {

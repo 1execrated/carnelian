@@ -108,6 +108,21 @@ struct FrameHistogram {
     }
 };
 
+// every repaint with its paint and swap cost, unconditionally: the histogram behind a flag only reports
+// after sixty samples, and a stall is exactly the case where sixty samples do not arrive.
+static void sceneRepaintLog(const char* format, ...)
+{
+    static const auto start = MonotonicTime::now();
+    va_list args;
+    va_start(args, format);
+    if (FILE* file = fopen("M:/logs/scene-repaints.txt", "a")) {
+        fprintf(file, "t=%.3f ", (MonotonicTime::now() - start).seconds());
+        vfprintf(file, format, args);
+        fclose(file);
+    }
+    va_end(args);
+}
+
 FrameHistogram& frameHistogram()
 {
     static FrameHistogram histogram;
@@ -310,7 +325,9 @@ void WCScene::repaintLastFrame()
     auto swapStart = MonotonicTime::now();
     m_context->swapBuffers();
     auto swapTime = (MonotonicTime::now() - swapStart).milliseconds();
-    m_paintCompletionCount++;
+    unsigned repaintCount = ++m_paintCompletionCount;
+    if (!(repaintCount % 30))
+        sceneRepaintLog("repaint %u paint=%.2f swap=%.2f ms\n", repaintCount, paintTime, swapTime);
     if (m_presentTickEvent)
         SetEvent(static_cast<HANDLE>(m_presentTickEvent));
     if (m_frameHistogramTest) {

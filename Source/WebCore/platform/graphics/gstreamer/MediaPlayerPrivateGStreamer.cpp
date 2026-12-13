@@ -353,7 +353,12 @@ struct MediaPlayerPrivateGStreamer::WCVideoFrameBridge {
         }
         // no per frame flush, release sync on the keyed mutex is what orders the gpu work for the reader
         auto flushDone = WTF::MonotonicTime::now();
-        keyedMutex->ReleaseSync(1);
+        // a release that fails leaves the mutex held by this side at key 0, and then both sides time out
+        // forever while every counter above still looks healthy.
+        HRESULT releaseResult = keyedMutex->ReleaseSync(1);
+        if (FAILED(releaseResult) && !(m_releaseFailCount++ % 30))
+            stage2BridgeLog("release failed count=%u hr=0x%08lx deviceRemoved=0x%08lx\n", m_releaseFailCount,
+                static_cast<unsigned long>(releaseResult), static_cast<unsigned long>(device ? device->GetDeviceRemovedReason() : 0));
         sequence++;
         auto total = (WTF::MonotonicTime::now() - start).milliseconds();
         m_pushCount++;
@@ -373,6 +378,7 @@ struct MediaPlayerPrivateGStreamer::WCVideoFrameBridge {
     ID3D11Query* m_copyDisjointQuery { nullptr };
     double m_lastGpuCopyMs { -1 };
     unsigned m_pushCount { 0 };
+    unsigned m_releaseFailCount { 0 };
     unsigned m_callCount { 0 };
     uint32_t width { 0 };
     uint32_t height { 0 };

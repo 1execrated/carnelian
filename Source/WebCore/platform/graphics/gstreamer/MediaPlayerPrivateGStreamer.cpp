@@ -5082,8 +5082,11 @@ void MediaPlayerPrivateGStreamer::checkWCBridgeProgress()
         m_wcStallLastProgress = now;
         return;
     }
-    if (now - m_wcStallLastProgress < 2_s || m_wcStallLogged || !m_wcFrameBridge)
+    if (now - m_wcStallLastProgress < 2_s || !m_wcFrameBridge)
         return;
+    // the logged flag gates the line, never the repair: gating both meant a stall the first attempt could not
+    // fix was logged once and then ignored forever, so the escalation below could never run.
+    bool shouldLogStall = !m_wcStallLogged;
     m_wcStallLogged = true;
     GstState pipelineState = GST_STATE_VOID_PENDING;
     GstState pending = GST_STATE_VOID_PENDING;
@@ -5093,7 +5096,8 @@ void MediaPlayerPrivateGStreamer::checkWCBridgeProgress()
     if (m_videoSink)
         gst_element_get_state(m_videoSink.get(), &sinkState, nullptr, 0);
     auto position = currentTime();
-    stage2BridgeLog("stall pushes=%u calls=%u pipeline=%s pending=%s sink=%s position=%.2f duration=%.2f\n",
+    if (shouldLogStall)
+        stage2BridgeLog("stall pushes=%u calls=%u pipeline=%s pending=%s sink=%s position=%.2f duration=%.2f\n",
         m_wcFrameBridge->m_pushCount, m_wcFrameBridge->m_callCount,
         gst_element_state_get_name(pipelineState), gst_element_state_get_name(pending),
         gst_element_state_get_name(sinkState), position.toDouble(), duration().toDouble());

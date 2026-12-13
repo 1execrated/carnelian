@@ -267,6 +267,11 @@ static unsigned s_updateCount = 0;
 static double s_updateLastMs = 0;
 static double s_updateMaxMs = 0;
 static double s_updateTotalMs = 0;
+// the two halves that could be the 40 ms: entering the gl context, and everything the update then touches.
+static double s_updateContextTotalMs = 0;
+static double s_updateContextMaxMs = 0;
+static double s_updateRestTotalMs = 0;
+static double s_updateRestMaxMs = 0;
 
 static unsigned s_repaintRequests = 0;
 // how long a dispatch waits before it runs: the difference between the rate repaints are asked for and the
@@ -421,12 +426,14 @@ void WCScene::repaintLastFrame()
             primaryDisplayInfo(panelSize, panelHz);
             static const char* panelLabel = getenv("WEBKIT_PRESENT_PANEL");
             if (FILE* file = fopen("M:/logs/scene-repaints.txt", "a")) {
-                fprintf(file, "present n=%u rate=%.1f/s interval=%d panel=%s(box) %dx%d @%.0f hz | req=%u dropped=%u ran=%u | updates=%u %.1f/%.1f/%.1f ms total/max/last | dispatch=%u %.1f/%.1f ms avg/max | total p50=%.2f p90=%.2f | paint p50=%.2f | swap p50=%.2f p90=%.2f max=%.2f\n",
+                fprintf(file, "present n=%u rate=%.1f/s interval=%d panel=%s(box) %dx%d @%.0f hz | req=%u dropped=%u ran=%u | updates=%u %.1f/%.1f/%.1f ms total/max/last | dispatch=%u %.1f/%.1f ms avg/max | ctx=%.1f/%.1f rest=%.1f/%.1f ms avg/max | total p50=%.2f p90=%.2f | paint p50=%.2f | swap p50=%.2f p90=%.2f max=%.2f\n",
                     static_cast<unsigned>(s_repaintCount), presentsPerSecond, m_context->swapInterval(),
                     panelLabel ? panelLabel : "primary", panelSize.width(), panelSize.height(), panelHz,
                     s_repaintRequests, s_repaintDropped, s_repaintsRan,
                     s_updateCount, s_updateTotalMs, s_updateMaxMs, s_updateLastMs,
                     s_dispatchCount, s_dispatchCount ? s_dispatchTotalMs / s_dispatchCount : 0.0, s_dispatchMaxMs,
+                    s_updateCount ? s_updateContextTotalMs / s_updateCount : 0.0, s_updateContextMaxMs,
+                    s_updateCount ? s_updateRestTotalMs / s_updateCount : 0.0, s_updateRestMaxMs,
                     at(samples, 0.50), at(samples, 0.90),
                     at(paints, 0.50), at(swaps, 0.50), at(swaps, 0.90), swaps.last());
                 fclose(file);
@@ -441,18 +448,27 @@ void WCScene::repaintLastFrame()
 std::optional<UpdateInfo> WCScene::update(WCUpdateInfo&& update)
 {
     auto updateStarted = MonotonicTime::now();
+    static double s_lastContextMs = 0;
     struct UpdateTimer {
         MonotonicTime started;
         ~UpdateTimer()
         {
             auto elapsed = (MonotonicTime::now() - started).milliseconds();
+            auto rest = elapsed - s_lastContextMs;
             ++s_updateCount;
             s_updateLastMs = elapsed;
             s_updateTotalMs += elapsed;
             s_updateMaxMs = std::max(s_updateMaxMs, elapsed);
+            s_updateContextTotalMs += s_lastContextMs;
+            s_updateContextMaxMs = std::max(s_updateContextMaxMs, s_lastContextMs);
+            s_updateRestTotalMs += rest;
+            s_updateRestMaxMs = std::max(s_updateRestMaxMs, rest);
         }
     } updateTimer { updateStarted };
-    if (!m_context->makeContextCurrent())
+    auto contextStarted = MonotonicTime::now();
+    auto contextOk = m_context->makeContextCurrent();
+    s_lastContextMs = (MonotonicTime::now() - contextStarted).milliseconds();
+    if (!contextOk)
         return std::nullopt;
 #if USE(GSTREAMER)
     auto frameStart = MonotonicTime::now();

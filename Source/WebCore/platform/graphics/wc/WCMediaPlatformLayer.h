@@ -34,6 +34,11 @@ public:
     // opens the handle, which is the direction that survives an integrity boundary (see integrityprobe).
     virtual uint64_t ensureSharedTextureHandle(const IntSize&) { return 0; }
     virtual uint64_t sharedTextureHandle() const { return 0; }
+
+    // the last frame sequence the compositor says it has copied for this layer. a writer that reads it can
+    // pick a slot that is provably free instead of guessing from frame age, and zero means the compositor has
+    // not copied anything yet, so the writer falls back to the age rule for the bootstrapping frames.
+    virtual uint32_t paintedCredit() const { return 0; }
 };
 
 } // namespace WebCore

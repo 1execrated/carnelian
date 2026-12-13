@@ -156,6 +156,14 @@ static void stage2BridgeLog(const char* format, ...);
 static void mpStage2Log(const char* format, ...);
 static bool wcStage2TexturePathEnabled();
 
+// an env knob that is set is not the same as an env knob that is on: WEBKIT_VIDEO_CREDIT=0 read with getenv
+// alone turns the credit channel on, and a control run that meant to switch it off silently did not.
+static bool stage2EnvOn(const char* name)
+{
+    auto* value = getenv(name);
+    return value && value[0] && value[0] != '0';
+}
+
 // a wedge that blocks the gstreamer threads and the web process main thread at the same time leaves nothing
 // behind to read, because every instrument so far logs from one of those two threads. this one logs from its
 // own thread, once a second, and says what the other two were doing when everything went quiet.
@@ -305,6 +313,7 @@ struct MediaPlayerPrivateGStreamer::WCVideoFrameBridge {
             s_loggedDevice = sourceDevice;
             stage2BridgeLog("bridge device %p (removed=0x%08lx)\n", (void*)sourceDevice, static_cast<unsigned long>(sourceDevice->GetDeviceRemovedReason()));
         }
+        creditSource = proxy;
         if (device == sourceDevice && width == sourceDesc.Width && height == sourceDesc.Height && m_slots[0].texture) {
             sourceDevice->Release();
             if (!sharedTexture) {
@@ -423,14 +432,29 @@ struct MediaPlayerPrivateGStreamer::WCVideoFrameBridge {
         // boundaries in twenty minutes at 60.0 presents a second with zero stalls and 160 gaps over 25 ms of
         // 72599. WEBKIT_BRIDGE_KEYED_MUTEX brings the old handoff back for bisecting.
         static const bool ringMode = !getenv("WEBKIT_BRIDGE_KEYED_MUTEX");
+        static const bool creditWanted = stage2EnvOn("WEBKIT_VIDEO_CREDIT");
+        const bool creditActive = creditWanted && creditSource;
         for (unsigned attempt = 0; attempt < kSlotCount && slotIndex < 0; ++attempt) {
             auto candidate = static_cast<size_t>((m_writeIndex + attempt) % kSlotCount);
             if (!m_slots[candidate].texture)
                 continue;
             if (ringMode) {
-                if (m_slots[candidate].announcedSequence && sequence < m_slots[candidate].announcedSequence + 2) {
-                    ++m_ringBusy;
-                    continue;
+                // age is a guess about the compositor: two frames old is longer than any copy measured here, but
+                // it is still a guess, and a guess that is wrong is a slot overwritten under a reader. the credit
+                // is the answer itself (the last sequence the compositor says it painted), so when it is flowing
+                // it decides and age is the fallback for the bootstrapping frames before it arrives.
+                auto credit = creditActive ? creditSource->paintedCredit() : 0;
+                if (m_slots[candidate].announcedSequence) {
+                    bool freeByCredit = credit >= m_slots[candidate].announcedSequence;
+                    bool freeByAge = sequence >= m_slots[candidate].announcedSequence + 2;
+                    if (credit ? !freeByCredit : !freeByAge) {
+                        ++m_ringBusy;
+                        if (credit)
+                            ++m_ringBusyByCredit;
+                        continue;
+                    }
+                    if (credit)
+                        ++m_slotPicksByCredit;
                 }
                 slotIndex = static_cast<int>(candidate);
                 ++m_slotAcquires[candidate];
@@ -530,7 +554,9 @@ struct MediaPlayerPrivateGStreamer::WCVideoFrameBridge {
         m_pushCount++;
         s_loopWatchdogStreamStage = 26;
         if (!(m_pushCount % 60))
-            stage2BridgeLog("bridge calls=%u ok=%u acquireFail=%u total=%.1f copy=%.1f gpuCopy=%.2f slot=%d\n", m_callCount, m_pushCount, m_acquireBusyCount, total, (copyDone - copyStart).milliseconds(), m_lastGpuCopyMs, slotIndex);
+            stage2BridgeLog("bridge calls=%u ok=%u acquireFail=%u total=%.1f copy=%.1f gpuCopy=%.2f slot=%d creditPicks=%u creditBusy=%u\n",
+                m_callCount, m_pushCount, m_acquireBusyCount, total, (copyDone - copyStart).milliseconds(), m_lastGpuCopyMs, slotIndex,
+                m_slotPicksByCredit, m_ringBusyByCredit);
         s_loopWatchdogStreamStage = 27;
         return true;
     }
@@ -544,6 +570,11 @@ struct MediaPlayerPrivateGStreamer::WCVideoFrameBridge {
     unsigned m_slotReleases[kSlotCount] { 0, 0, 0 };
     unsigned m_slotReclaims { 0 };
     unsigned m_ringBusy { 0 };
+    // the credit side of the ring: how many slot picks were decided by the compositor's own answer, and how
+    // many by age, so a run says which rule was actually in force.
+    WebCore::WCMediaPlatformLayer* creditSource { nullptr };
+    unsigned m_slotPicksByCredit { 0 };
+    unsigned m_ringBusyByCredit { 0 };
     ID3D11Device* device { nullptr };
     ID3D11DeviceContext* context { nullptr };
     ID3D11Texture2D* sharedTexture { nullptr };

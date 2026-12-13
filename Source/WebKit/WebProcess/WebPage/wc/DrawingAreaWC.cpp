@@ -206,6 +206,17 @@ void DrawingAreaWC::updateRenderingWithForcedRepaintAsync(WebPage&, CompletionHa
 
 void DrawingAreaWC::triggerRenderingUpdate()
 {
+    // the web process defers every rendering update while it waits for the gpu process to say it displayed
+    // the last one. a stall where the page is alive but nothing paints is exactly this flag never clearing.
+    static unsigned s_triggerCalls = 0;
+    ++s_triggerCalls;
+    if (!(s_triggerCalls % 30)) {
+        if (FILE* file = fopen("M:/logs/scene-repaints.txt", "a")) {
+            fprintf(file, "trigger %u suspended=%d waitDidUpdate=%d deferred=%d\n", s_triggerCalls,
+                m_isRenderingSuspended ? 1 : 0, m_waitDidUpdate ? 1 : 0, m_hasDeferredRenderingUpdate ? 1 : 0);
+            fclose(file);
+        }
+    }
     if (m_isRenderingSuspended || m_waitDidUpdate) {
         m_hasDeferredRenderingUpdate = true;
         return;
@@ -418,6 +429,14 @@ RefPtr<ImageBuffer> DrawingAreaWC::createImageBuffer(FloatSize size, float devic
 
 void DrawingAreaWC::displayDidRefresh(MonotonicTime)
 {
+    static unsigned s_didRefreshCalls = 0;
+    ++s_didRefreshCalls;
+    if (!(s_didRefreshCalls % 30)) {
+        if (FILE* file = fopen("M:/logs/scene-repaints.txt", "a")) {
+            fprintf(file, "didRefresh %u\n", s_didRefreshCalls);
+            fclose(file);
+        }
+    }
     m_waitDidUpdate = false;
     didCompleteRenderingUpdateDisplay();
     didCompleteRenderingFrame();

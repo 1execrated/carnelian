@@ -310,8 +310,17 @@ void WCScene::repaintLastFrame()
         }
         s_lastPresent = frameStart;
     }
-    if (!m_context->makeContextCurrent())
+    // a paint that returns without painting is the whole stall: nothing consumes, the writer is refused, no
+    // frame is announced and nothing asks again. the two early returns here are silent, so they get counted.
+    static unsigned s_repaintCalls = 0;
+    ++s_repaintCalls;
+    if (!(s_repaintCalls % 30))
+        sceneRepaintLog("repaint call %u hasFrameState=%d offscreen=%d\n", s_repaintCalls, m_hasFrameState ? 1 : 0, m_lastOffscreenFrame ? 1 : 0);
+    if (!m_context->makeContextCurrent()) {
+        if (!(s_repaintCalls % 30))
+            sceneRepaintLog("makeContextCurrent failed on repaint call %u\n", s_repaintCalls);
         return;
+    }
     glViewport(0, 0, m_lastViewport.width(), m_lastViewport.height());
     auto paintStart = MonotonicTime::now();
     m_textureMapper->beginPainting(WebCore::TextureMapper::FlipY::No, nullptr);

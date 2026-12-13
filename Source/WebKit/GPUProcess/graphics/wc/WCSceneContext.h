@@ -45,9 +45,13 @@ public:
     bool makeContextCurrent();
     std::unique_ptr<WebCore::TextureMapper> createTextureMapper();
     void swapBuffers();
+    // 1 is the egl default, which is vsync. a measurement that says "presented at 15 a second" is meaningless
+    // without saying which of the two it was, so the value a run actually ran with travels with the line.
+    int swapInterval() const { return m_swapInterval; }
 
 private:
     const std::unique_ptr<WebCore::GLContext> m_glContext;
+    int m_swapInterval { 1 };
 };
 
 } // namespace WebKit

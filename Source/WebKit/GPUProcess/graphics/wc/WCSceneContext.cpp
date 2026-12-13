@@ -65,10 +65,12 @@ void WCSceneContext::swapBuffers()
     // measurement knob, the desktop present path blocks eglSwapBuffers when nothing else drives
     // frames, a vsync of 0 makes it return immediately so static pages can be measured.
     static bool swapIntervalSet = false;
-    if (!swapIntervalSet && getenv("WEBKIT_EGL_SWAP_INTERVAL_0")) {
+    if (!swapIntervalSet) {
         swapIntervalSet = true;
-        if (auto display = eglGetCurrentDisplay(); display != EGL_NO_DISPLAY)
-            eglSwapInterval(display, 0);
+        if (getenv("WEBKIT_EGL_SWAP_INTERVAL_0")) {
+            if (auto display = eglGetCurrentDisplay(); display != EGL_NO_DISPLAY && eglSwapInterval(display, 0) == EGL_TRUE)
+                m_swapInterval = 0;
+        }
     }
 #endif
     m_glContext->swapBuffers();

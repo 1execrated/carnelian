@@ -280,9 +280,22 @@ void WCScene::scheduleRepaint()
     });
 }
 
+#if PLATFORM(WIN)
+static void primaryDisplayInfo(WebCore::IntSize& size, double& hz)
+{
+    DEVMODEW mode { };
+    mode.dmSize = sizeof(mode);
+    if (EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &mode)) {
+        size = { static_cast<int>(mode.dmPelsWidth), static_cast<int>(mode.dmPelsHeight) };
+        hz = mode.dmDisplayFrequency ? static_cast<double>(mode.dmDisplayFrequency) : 0;
+    }
+}
+#endif
+
 void WCScene::repaintLastFrame()
 {
     m_presentPaintInFlight = false;
+    static const bool presentLogEnabled = getenv("WEBKIT_PRESENT_LOG");
     static unsigned s_repaintCount = 0;
     ++s_repaintCount;
     if (!m_hasFrameState || m_lastOffscreenFrame)
@@ -339,8 +352,10 @@ void WCScene::repaintLastFrame()
         sceneRepaintLog("repaint %u paint=%.2f swap=%.2f ms\n", repaintCount, paintTime, swapTime);
     if (m_presentTickEvent)
         SetEvent(static_cast<HANDLE>(m_presentTickEvent));
-    if (m_frameHistogramTest) {
+    if (m_frameHistogramTest || presentLogEnabled) {
         static Vector<double> samples, paints, swaps;
+        static MonotonicTime s_lastPresentReport;
+        static unsigned s_lastPresentCount;
         samples.append((MonotonicTime::now() - frameStart).milliseconds());
         paints.append(paintTime);
         swaps.append(swapTime);
@@ -351,9 +366,27 @@ void WCScene::repaintLastFrame()
             auto at = [](Vector<double>& values, double p) {
                 return values[std::min(values.size() - 1, static_cast<size_t>(p * values.size()))];
             };
+            auto nowForReport = MonotonicTime::now();
+            double presentsPerSecond = 0;
+            if (s_lastPresentReport) {
+                auto seconds = (nowForReport - s_lastPresentReport).seconds();
+                if (seconds > 0)
+                    presentsPerSecond = (repaintCount - s_lastPresentCount) / seconds;
+            }
+            s_lastPresentReport = nowForReport;
+            s_lastPresentCount = repaintCount;
+            // the panel and its refresh rate come from the desktop because the scene has no window handle, and
+            // the label comes from the harness that placed the window: a presented rate without the panel that
+            // produced it is the number that made three weeks of gates wrong.
+            WebCore::IntSize panelSize;
+            double panelHz = 0;
+            primaryDisplayInfo(panelSize, panelHz);
+            static const char* panelLabel = getenv("WEBKIT_PRESENT_PANEL");
             if (FILE* file = fopen("M:/logs/scene-repaints.txt", "a")) {
-                fprintf(file, "n=%u repaint total p50=%.2f p90=%.2f | paint p50=%.2f | swap p50=%.2f p90=%.2f max=%.2f\n",
-                    static_cast<unsigned>(s_repaintCount), at(samples, 0.50), at(samples, 0.90),
+                fprintf(file, "present n=%u rate=%.1f/s interval=%d panel=%s(box) %dx%d @%.0f hz | total p50=%.2f p90=%.2f | paint p50=%.2f | swap p50=%.2f p90=%.2f max=%.2f\n",
+                    static_cast<unsigned>(s_repaintCount), presentsPerSecond, m_context->swapInterval(),
+                    panelLabel ? panelLabel : "primary", panelSize.width(), panelSize.height(), panelHz,
+                    at(samples, 0.50), at(samples, 0.90),
                     at(paints, 0.50), at(swaps, 0.50), at(swaps, 0.90), swaps.last());
                 fclose(file);
             }

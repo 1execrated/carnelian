@@ -159,17 +159,20 @@ public:
 
     void sample()
     {
-        auto logPath = m_logPath.utf8();
-        auto file = fopen(reinterpret_cast<const char*>(logPath.data()), "a");
-        if (!file) {
-            static int failures = 0;
-            if (failures++ < 5) {
-                if (FILE* diag = fopen("M:/logs/ui-errors.txt", "a")) {
-                    fprintf(diag, "memory account: sample cannot open %s errno=%d\n", reinterpret_cast<const char*>(logPath.data()), errno);
-                    fclose(diag);
+        // the log is optional, the policy is not: with no path this still counts and still releases.
+        FILE* file = nullptr;
+        if (!m_logPath.isEmpty()) {
+            auto logPath = m_logPath.utf8();
+            file = fopen(reinterpret_cast<const char*>(logPath.data()), "a");
+            if (!file) {
+                static int failures = 0;
+                if (failures++ < 5) {
+                    if (FILE* diag = fopen("M:/logs/ui-errors.txt", "a")) {
+                        fprintf(diag, "memory account: sample cannot open %s errno=%d\n", reinterpret_cast<const char*>(logPath.data()), errno);
+                        fclose(diag);
+                    }
                 }
             }
-            return;
         }
         size_t totalWorkingSet = 0;
         size_t totalPrivateWorkingSet = 0;
@@ -227,13 +230,15 @@ public:
             });
         }
 
-        fprintf(file, "t=%.0f total_ws=%zu privWS=%zu commit=%zu procs=%u failed=%u over=%d ceiling_mb=%zu released=%d detail=[%s]\n",
-            MonotonicTime::now().secondsSinceEpoch().milliseconds() / 1000.0,
-            totalWorkingSet / (1024 * 1024), totalPrivateWorkingSet / (1024 * 1024),
-            totalCommit / (1024 * 1024), processCount, failureCount, overCeiling ? 1 : 0, m_ceilingBytes / (1024 * 1024),
-            released ? 1 : 0,
-            reinterpret_cast<const char*>(detail.toString().utf8().data()));
-        fclose(file);
+        if (file) {
+            fprintf(file, "t=%.0f total_ws=%zu privWS=%zu commit=%zu procs=%u failed=%u over=%d ceiling_mb=%zu released=%d detail=[%s]\n",
+                MonotonicTime::now().secondsSinceEpoch().milliseconds() / 1000.0,
+                totalWorkingSet / (1024 * 1024), totalPrivateWorkingSet / (1024 * 1024),
+                totalCommit / (1024 * 1024), processCount, failureCount, overCeiling ? 1 : 0, m_ceilingBytes / (1024 * 1024),
+                released ? 1 : 0,
+                reinterpret_cast<const char*>(detail.toString().utf8().data()));
+            fclose(file);
+        }
     }
 
 private:
@@ -263,13 +268,17 @@ void ProcessMemoryAccount::startIfEnabled(ProcessIdentityProvider&& provider, Pr
         fprintf(file, " thread=%lu main=%d\n", (unsigned long)GetCurrentThreadId(), isMainThread());
         fclose(file);
     }
-    if (!logSetting || !*logSetting)
-        return;
-    auto path = String::fromUTF8(logSetting);
-    if (path == "1"_s)
-        path = "M:/logs/process-memory.txt"_s;
+    // the ceiling is a policy, not an experiment: it is armed on every launch with the 1 gb budget the
+    // objective sets, and the log file is the part that is opt in. a policy that only runs when someone
+    // remembers to export a variable does not hold a browser under a ceiling, it documents one.
+    String path;
+    if (logSetting && *logSetting) {
+        path = String::fromUTF8(logSetting);
+        if (path == "1"_s)
+            path = "M:/logs/process-memory.txt"_s;
+    }
 
-    size_t ceilingBytes = 0;
+    size_t ceilingBytes = 1024u * 1024 * 1024;
     if (auto* limitSetting = getenv("WEBKIT_PROCESS_MEMORY_LIMIT_MB"))
         ceilingBytes = static_cast<size_t>(atoi(limitSetting)) * 1024 * 1024;
 

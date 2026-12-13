@@ -43,6 +43,13 @@ std::optional<uint64_t> WCVideoLayerManager::createLayer(WebCore::ProcessIdentif
     m_processIdentifier = processIdentifier;
     m_layers.add(value, WTF::move(layer));
     WTFLogAlways("WCVideoLayerManager: created layer %llu for the web process", static_cast<unsigned long long>(value));
+    // a page that plays ads makes and breaks video elements, and each one is a layer with textures behind it.
+    // created minus destroyed is the only number that says whether those layers are actually going away.
+    if (FILE* file = fopen("M:/logs/wc-video-layer.txt", "a")) {
+        static unsigned created = 0;
+        fprintf(file, "layer created id=%llu created=%u live=%u\n", static_cast<unsigned long long>(value), ++created, m_layers.size());
+        fclose(file);
+    }
     return value;
 }
 
@@ -90,6 +97,11 @@ void WCVideoLayerManager::destroyLayer(uint64_t identifier)
     // destroying the layer notifies the content buffer client, which clears the scene contents layer
     // and removes the content buffer from the manager.
     WTFLogAlways("WCVideoLayerManager: destroying layer %llu", static_cast<unsigned long long>(identifier));
+    if (FILE* file = fopen("M:/logs/wc-video-layer.txt", "a")) {
+        static unsigned destroyed = 0;
+        fprintf(file, "layer destroyed id=%llu destroyed=%u live=%u\n", static_cast<unsigned long long>(identifier), ++destroyed, m_layers.size());
+        fclose(file);
+    }
 }
 
 } // namespace WebKit

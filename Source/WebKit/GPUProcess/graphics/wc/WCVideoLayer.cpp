@@ -153,6 +153,8 @@ struct WCVideoLayer::Impl {
     Vector<double> copyGpuTimes;
     Vector<double> drawGpuTimes;
     bool finishInstrumentation { false };
+    unsigned openFailures { 0 };
+    bool deadTexture { false };
 };
 
 WCVideoLayer::WCVideoLayer()
@@ -401,6 +403,11 @@ void WCVideoLayer::releaseExternalTexture()
 bool WCVideoLayer::openExternalTexture()
 {
     auto& impl = *m_impl;
+    // a5 needs a way to see the dead-texture face on demand: a broken handle is rare in the field and
+    // impossible to schedule, so the test hook fails the open the same way a dead handle does.
+    static const bool forceDeadTexture = getenv("WEBKIT_WC_FORCE_DEAD_TEXTURE");
+    if (forceDeadTexture)
+        return false;
     if (!impl.pendingHandle || !impl.device || !impl.context)
         return false;
 
@@ -693,6 +700,14 @@ void WCVideoLayer::paintToTextureMapper(WebCore::TextureMapper& textureMapper, c
             m_failed ? 1 : 0, m_initialized ? 1 : 0, m_impl->externalMode ? 1 : 0,
             static_cast<unsigned long long>(m_impl->pendingHandle));
 
+    // the face of a dead shared texture: a flat marker where the video should be, so a broken handoff is not
+    // mistaken for a frozen picture or black content. it is drawn every paint until an open succeeds again,
+    // and it is checked before m_failed because a layer can latch failed after the texture died.
+    if (m_impl->deadTexture) {
+        textureMapper.drawSolidColor(targetRect, modelViewMatrix, WebCore::Color { WebCore::SRGBA<uint8_t> { 158, 20, 20 } }, true);
+        return;
+    }
+
     if (m_failed)
         return;
 
@@ -726,15 +741,27 @@ void WCVideoLayer::paintToTextureMapper(WebCore::TextureMapper& textureMapper, c
         // twin when the frame size really changes.
         if ((!impl.externalTexture || impl.pendingHandle != impl.openHandle) && !impl.externalOwned) {
             if (!openExternalTexture()) {
-                // once the layer has painted, a failed open is retried on the next paint instead of latching
-                // the whole layer dead: a handle that went stale between the reopen request and the open is
-                // exactly the case the repair exists for.
-                if (!m_copyCount) {
-                    m_failed = true;
-                    return;
+                ++impl.openFailures;
+                // a dead shared texture used to look exactly like a frozen video: the last good frame stayed on
+                // screen and nothing said why. an open that fails is not itself proof of death, because a handle
+                // can go stale between the announce and the open, so a few attempts are allowed; after that the
+                // texture is dead and the layer paints a marker rather than the last frame.
+                if (impl.openFailures >= 3 && !impl.deadTexture) {
+                    impl.deadTexture = true;
+                    externalSourceLog("DEAD TEXTURE: %u consecutive open failures handle=%llu size=%dx%d, painting a marker\n",
+                        impl.openFailures, static_cast<unsigned long long>(impl.pendingHandle), impl.pendingSize.width(), impl.pendingSize.height());
                 }
-                externalSourceLog("openExternalTexture failed after a repair, retrying on the next paint\n");
+                // opens are retried on the next paint, including before the first frame: latching m_failed here
+                // was what made a broken handoff a black layer with no face at all.
+                if (impl.openFailures == 1)
+                    externalSourceLog("openExternalTexture failed, retrying on the next paint\n");
                 return;
+            }
+            if (impl.openFailures || impl.deadTexture) {
+                externalSourceLog("DEAD TEXTURE recovered after %u failures handle=%llu\n",
+                    impl.openFailures, static_cast<unsigned long long>(impl.openHandle));
+                impl.openFailures = 0;
+                impl.deadTexture = false;
             }
         }
 

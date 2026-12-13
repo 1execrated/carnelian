@@ -182,7 +182,7 @@ WebKitVideoSinkSignalIdentifiers webKitVideoSinkSetMediaPlayerPrivate(GstElement
         if (!player)
             return GST_FLOW_OK;
 
-        player->triggerRepaint(WTF::move(sample));
+        player->triggerRepaint(WTF::move(sample), true);
         return GST_FLOW_OK;
     }), new MediaPlayerPrivateNotifier { player }, MediaPlayerPrivateNotifier::destruct, static_cast<GConnectFlags>(0));
 

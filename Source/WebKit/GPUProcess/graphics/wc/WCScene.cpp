@@ -298,6 +298,7 @@ static double s_dispatchMaxMs = 0;
 static MonotonicTime s_dispatchStarted;
 static unsigned s_repaintDropped = 0;
 static unsigned s_repaintsRan = 0;
+static unsigned s_repaintThrottled = 0;
 
 void WCScene::scheduleRepaint()
 {
@@ -320,7 +321,24 @@ void WCScene::scheduleRepaint()
     // the scene and its gl context live on the streaming work queue, not the main thread, a repaint
     // from any other thread fails eglMakeCurrent with EGL_BAD_ACCESS.
     s_dispatchStarted = MonotonicTime::now();
-    remoteGraphicsStreamWorkQueue().dispatch([this] {
+    // one layer that never stops being dirty asks for repaints as fast as the queue can answer them, and
+    // measured on a wedged video layer that is 1996825 requests and 1005000 presents in five minutes, 10152
+    // a second on a 100 hz panel. that starves the gpu until d3d calls on the video thread block, so no
+    // presenter is allowed to run faster than 4 ms apart: 250 a second, still far above the panel.
+    static MonotonicTime s_lastRepaintStarted;
+    static const Seconds minRepaintInterval { 4_ms };
+    auto now = MonotonicTime::now();
+    auto delay = Seconds(0);
+    if (!s_lastRepaintStarted.isNaN() && now - s_lastRepaintStarted < minRepaintInterval)
+        delay = minRepaintInterval - (now - s_lastRepaintStarted);
+    s_lastRepaintStarted = now + delay;
+    auto repaintBlock = [this, delay] {
+        if (delay > 0_s) {
+            // the queue has no delayed dispatch, and the storm this guards against is exactly the case where
+            // nothing else on the queue matters, so the wait happens here and costs at most 4 ms.
+            ++s_repaintThrottled;
+            WTF::sleep(delay);
+        }
         if (s_dispatchStarted) {
             auto waited = (MonotonicTime::now() - s_dispatchStarted).milliseconds();
             ++s_dispatchCount;
@@ -335,7 +353,8 @@ void WCScene::scheduleRepaint()
         // which is the newest frame rather than a lost one.
         if (m_repaintWanted.exchange(false))
             scheduleRepaint();
-    });
+    };
+    remoteGraphicsStreamWorkQueue().dispatch(WTF::move(repaintBlock));
 }
 
 #if PLATFORM(WIN)

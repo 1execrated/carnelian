@@ -156,6 +156,46 @@ static void stage2BridgeLog(const char* format, ...);
 static void mpStage2Log(const char* format, ...);
 static bool wcStage2TexturePathEnabled();
 
+// a wedge that blocks the gstreamer threads and the web process main thread at the same time leaves nothing
+// behind to read, because every instrument so far logs from one of those two threads. this one logs from its
+// own thread, once a second, and says what the other two were doing when everything went quiet.
+// WEBKIT_LOOP_WATCHDOG turns it on.
+static std::atomic<int> s_loopWatchdogMainStage { 0 };
+static std::atomic<int> s_loopWatchdogStreamStage { 0 };
+static std::atomic<unsigned> s_loopWatchdogPushes { 0 };
+
+struct LoopWatchdogStage {
+    explicit LoopWatchdogStage(int stage) { s_loopWatchdogMainStage = stage; }
+    ~LoopWatchdogStage() { s_loopWatchdogMainStage = 0; }
+};
+
+struct LoopWatchdogStreamStage {
+    explicit LoopWatchdogStreamStage(int stage) { s_loopWatchdogStreamStage = stage; }
+    ~LoopWatchdogStreamStage() { s_loopWatchdogStreamStage = 0; }
+};
+
+static void startLoopWatchdog()
+{
+    static std::once_flag once;
+    std::call_once(once, [] {
+        if (!getenv("WEBKIT_LOOP_WATCHDOG"))
+            return;
+        Thread::create("LoopWatchdog"_s, [] {
+            static const auto start = WTF::MonotonicTime::now();
+            for (;;) {
+                sleep(1_s);
+                if (FILE* file = fopen("M:/logs/loop-watchdog.txt", "a")) {
+                    fprintf(file, "t=%.1f main=%d stream=%d pushes=%u\n",
+                        (WTF::MonotonicTime::now() - start).seconds(),
+                        s_loopWatchdogMainStage.load(), s_loopWatchdogStreamStage.load(),
+                        s_loopWatchdogPushes.load());
+                    fclose(file);
+                }
+            }
+        });
+    });
+}
+
 // the bridge between the decoder and the compositor process. the decoder pool textures are decoder
 // bind only and not shareable, so each frame is gpu copied into a keyed mutex protected texture that
 // is shared with the gpu process by handle. no cpu pixels.
@@ -357,6 +397,7 @@ struct MediaPlayerPrivateGStreamer::WCVideoFrameBridge {
         // if the stalls stop without the mutex, the mutex is what deadlocks and tearing is the price of the
         // measurement, not a design.
         static const bool mutexFree = getenv("WEBKIT_BRIDGE_NO_MUTEX");
+        s_loopWatchdogStreamStage = 23;
         int slotIndex = -1;
         HRESULT acquireResult = E_FAIL;
         for (unsigned attempt = 0; attempt < 2 && slotIndex < 0; ++attempt) {
@@ -425,6 +466,7 @@ struct MediaPlayerPrivateGStreamer::WCVideoFrameBridge {
             context->Begin(m_copyDisjointQuery);
             context->End(m_copyStartQuery);
         }
+        s_loopWatchdogStreamStage = 24;
         auto copyStart = WTF::MonotonicTime::now();
         context->CopySubresourceRegion(slot.texture, 0, 0, 0, 0, source, subresource, nullptr);
         auto copyDone = WTF::MonotonicTime::now();
@@ -435,6 +477,7 @@ struct MediaPlayerPrivateGStreamer::WCVideoFrameBridge {
         // no per frame flush, release sync on the keyed mutex is what orders the gpu work for the reader.
         // a release that fails leaves the mutex held by this side at key 0, and then both sides time out
         // forever while every counter above still looks healthy.
+        s_loopWatchdogStreamStage = 25;
         HRESULT releaseResult = mutexFree ? S_OK : slot.mutex->ReleaseSync(1);
         if (FAILED(releaseResult) && !(m_releaseFailCount++ % 30))
             stage2BridgeLog("release failed count=%u hr=0x%08lx deviceRemoved=0x%08lx\n", m_releaseFailCount,
@@ -447,8 +490,10 @@ struct MediaPlayerPrivateGStreamer::WCVideoFrameBridge {
         ++m_slotReleases[static_cast<size_t>(slotIndex)];
         auto total = (WTF::MonotonicTime::now() - start).milliseconds();
         m_pushCount++;
+        s_loopWatchdogStreamStage = 26;
         if (!(m_pushCount % 60))
             stage2BridgeLog("bridge calls=%u ok=%u acquireFail=%u total=%.1f copy=%.1f gpuCopy=%.2f slot=%d\n", m_callCount, m_pushCount, m_acquireBusyCount, total, (copyDone - copyStart).milliseconds(), m_lastGpuCopyMs, slotIndex);
+        s_loopWatchdogStreamStage = 27;
         return true;
     }
 
@@ -1054,6 +1099,7 @@ bool MediaPlayerPrivateGStreamer::doSeek(const SeekTarget& target, float rate, b
 
 Ref<MediaTimePromise> MediaPlayerPrivateGStreamer::seekToTarget(const SeekTarget& inTarget)
 {
+    LoopWatchdogStage watchdogStage(10);
     if (auto previousSeekPromise = std::exchange(m_seekPromise, std::nullopt))
         previousSeekPromise->reject(PlatformMediaError::Cancelled);
 
@@ -3459,6 +3505,7 @@ void MediaPlayerPrivateGStreamer::didPreroll()
 
 void MediaPlayerPrivateGStreamer::updateStates()
 {
+    LoopWatchdogStage watchdogStage(11);
     if (!m_pipeline || m_didErrorOccur)
         return;
 
@@ -4642,9 +4689,10 @@ void MediaPlayerPrivateGStreamer::seekLog(const char* format, ...)
     va_end(args);
 }
 
-void MediaPlayerPrivateGStreamer::triggerRepaint(GRefPtr<GstSample>&& sample)
+void MediaPlayerPrivateGStreamer::triggerRepaint(GRefPtr<GstSample>&& sample, bool fromPreroll)
 {
     ASSERT(!isMainThread());
+    LoopWatchdogStreamStage watchdogStreamStage(1);
 
 #if PLATFORM(WIN) && USE(GRAPHICS_LAYER_WC)
     // how late the video branch is against the pipeline clock is the number that decides whether the
@@ -4709,6 +4757,11 @@ void MediaPlayerPrivateGStreamer::triggerRepaint(GRefPtr<GstSample>&& sample)
     }
 
 #if PLATFORM(WIN) && USE(GRAPHICS_LAYER_WC)
+    // a preroll sample is the one render a state change waits for, so nothing on this path may touch the gpu:
+    // the bridge recreated two 4k shared textures here and blocked the streaming thread inside the driver, the
+    // sink never left PAUSED and the pipeline stayed async forever. the frame is dropped, the next one paints.
+    if (stage2Sample && fromPreroll)
+        stage2Sample = nullptr;
     if (stage2Sample) {
         // the copy has to happen on the gstreamer streaming thread, the decoder uses the same d3d11
         // immediate context on that thread and d3d11 contexts are not safe across threads.
@@ -4969,6 +5022,7 @@ static void stage2BridgeLog(const char* format, ...)
 
 void MediaPlayerPrivateGStreamer::pushFrameToWCPlatformLayer(GRefPtr<GstSample>&& sample)
 {
+    LoopWatchdogStreamStage watchdogStreamStage(2);
     if (!m_wcPlatformLayer)
         return;
     if (!m_wcFrameBridge && m_wcBridgeCalls++ == 0)
@@ -5019,7 +5073,13 @@ void MediaPlayerPrivateGStreamer::pushFrameToWCPlatformLayer(GRefPtr<GstSample>&
                 protectedThis->m_wcPlatformLayer->ensureSharedTextureHandle(size);
         });
     }
-    if (m_wcFrameBridge->ensure(source, desc, m_wcPlatformLayer.get()) && m_wcFrameBridge->push(source, subresource)) {
+    // the two gpu calls that can sit in the driver are named separately: 21 is the shared texture set being
+    // created, 22 is the copy, so a watchdog line says which one the streaming thread never came back from.
+    s_loopWatchdogStreamStage = 21;
+    bool ensured = m_wcFrameBridge->ensure(source, desc, m_wcPlatformLayer.get());
+    s_loopWatchdogStreamStage = 22;
+    if (ensured && m_wcFrameBridge->push(source, subresource)) {
+        ++s_loopWatchdogPushes;
         if (!m_wcBridgeFrameLogged) {
             m_wcBridgeFrameLogged = true;
             stage2BridgeLog("first shared frame %ux%u handle=%llu\n", desc.Width, desc.Height, static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(m_wcFrameBridge->sharedHandle)));
@@ -5065,6 +5125,7 @@ void MediaPlayerPrivateGStreamer::pushFrameToWCPlatformLayer(GRefPtr<GstSample>&
             });
         }
     }
+    s_loopWatchdogStreamStage = 23;
     source->Release();
 }
 
@@ -5101,6 +5162,16 @@ void MediaPlayerPrivateGStreamer::checkWCBridgeProgress()
         m_wcFrameBridge->m_pushCount, m_wcFrameBridge->m_callCount,
         gst_element_state_get_name(pipelineState), gst_element_state_get_name(pending),
         gst_element_state_get_name(sinkState), position.toDouble(), duration().toDouble());
+    // the loop wedge in its commonest shape: the flush seek landed, the pipeline is sitting paused on the
+    // target with nothing pending any more, and the only thing missing is the async-done that was supposed to
+    // close the seek. the promise stays open, seeking stays 1, and the pending seek that restarts playback is
+    // never committed, so playback waits for a message that already went missing. nothing is waiting on the
+    // pipeline here, so close the seek and let the state request below resume it.
+    if (m_isSeeking && !m_isSeekPending && pipelineState == GST_STATE_PAUSED && pending == GST_STATE_VOID_PENDING
+        && position.isValid() && position.toDouble() < 0.5) {
+        seekLog("stall: seek landed without async-done, closing it at %.2f\n", position.toDouble());
+        finishSeek();
+    }
     // a pipeline only posts async-done once every sink has prerolled, so one child that never finishes its
     // transition holds the whole loop forever and the only visible symptom is a state change that never comes
     // back. dump the children that are still pending, once, and the element has a name.
@@ -5170,6 +5241,7 @@ PlatformLayer* MediaPlayerPrivateGStreamer::platformLayer()
             m_wcAcceleratedPath = true;
     }
 #if PLATFORM(WIN) && USE(GRAPHICS_LAYER_WC)
+    startLoopWatchdog();
     if (!m_wcStallTimer) {
         m_wcStallTimer = makeUnique<RunLoop::Timer>(RunLoop::mainSingleton(), "WCBridgeStall"_s, [weakThis = ThreadSafeWeakPtr { *this }]() mutable {
             if (RefPtr protectedThis = weakThis.get())

@@ -234,7 +234,7 @@ public:
     void handleStreamCollectionMessage(GstMessage*);
     void handleMessage(GstMessage*);
 
-    void triggerRepaint(GRefPtr<GstSample>&&);
+    void triggerRepaint(GRefPtr<GstSample>&&, bool fromPreroll = false);
 #if USE(GSTREAMER_GL)
     void flushCurrentBuffer();
 #endif

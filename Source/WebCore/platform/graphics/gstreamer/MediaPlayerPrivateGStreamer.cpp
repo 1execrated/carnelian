@@ -1546,6 +1546,11 @@ MediaPlayerPrivateGStreamer::ChangePipelineStateResult MediaPlayerPrivateGStream
 
     updateVideoSinkStatistics();
 
+    // who asks the pipeline to change state is the question the loop wedge keeps posing: the pipeline ends up
+    // genuinely PAUSED at position zero and nothing in the logs says which request did it.
+    seekLog("state request %s current=%s pending=%s playing=%d end=%d seeking=%d\n",
+        gst_state_get_name(newState), gst_state_get_name(currentState), gst_state_get_name(pending),
+        m_isPipelinePlaying ? 1 : 0, m_isEndReached ? 1 : 0, m_isSeeking ? 1 : 0);
     change = gst_element_set_state(m_pipeline.get(), newState);
     GST_DEBUG_OBJECT(pipeline(), "Changing state returned %s", gst_state_change_return_get_name(change));
 

@@ -369,11 +369,31 @@ struct MediaPlayerPrivateGStreamer::WCVideoFrameBridge {
                 ++m_slotAcquires[candidate];
             }
         }
+        if (slotIndex < 0 && !mutexFree) {
+            // a slot is handed over by releasing key 1, and the reader only ever opens the newest handle, so a
+            // handoff the reader never took leaves that slot offered at key 1 and refusing the writer forever:
+            // one skipped slot costs half the handoff and that is exactly what a collapse to 16 copies a second
+            // looks like. taking key 1 and giving key 0 back reclaims it, and this only runs on the path that was
+            // about to drop the frame, so a slot the reader really holds still answers WAIT_TIMEOUT and is left
+            // alone.
+            for (unsigned candidate = 0; candidate < 2 && slotIndex < 0; ++candidate) {
+                if (!m_slots[candidate].texture || !m_slots[candidate].mutex)
+                    continue;
+                if (m_slots[candidate].mutex->AcquireSync(1, 0) != S_OK)
+                    continue;
+                m_slots[candidate].mutex->ReleaseSync(0);
+                ++m_slotReclaims;
+                if (m_slots[candidate].mutex->AcquireSync(0, acquireTimeoutMs) == S_OK) {
+                    slotIndex = static_cast<int>(candidate);
+                    ++m_slotAcquires[candidate];
+                }
+            }
+        }
         if (slotIndex < 0) {
             auto waited = (WTF::MonotonicTime::now() - start).milliseconds();
             ++m_acquireBusyCount;
             if (waited > 5 || !(m_acquireBusyCount % 30))
-                stage2BridgeLog("acquire busy count=%u waited=%.1f ms calls=%u ok=%u hr=0x%08lx deviceRemoved=0x%08lx slotMutex=%p/%p slotHandle=%llu/%llu acq=%u/%u rel=%u/%u\n", m_acquireBusyCount, waited, m_callCount, m_pushCount, static_cast<unsigned long>(acquireResult), static_cast<unsigned long>(device ? device->GetDeviceRemovedReason() : 0), (void*)m_slots[0].mutex, (void*)m_slots[1].mutex, static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(m_slots[0].handle)), static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(m_slots[1].handle)), m_slotAcquires[0], m_slotAcquires[1], m_slotReleases[0], m_slotReleases[1]);
+                stage2BridgeLog("acquire busy count=%u waited=%.1f ms calls=%u ok=%u hr=0x%08lx deviceRemoved=0x%08lx slotMutex=%p/%p slotHandle=%llu/%llu acq=%u/%u rel=%u/%u reclaims=%u\n", m_acquireBusyCount, waited, m_callCount, m_pushCount, static_cast<unsigned long>(acquireResult), static_cast<unsigned long>(device ? device->GetDeviceRemovedReason() : 0), (void*)m_slots[0].mutex, (void*)m_slots[1].mutex, static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(m_slots[0].handle)), static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(m_slots[1].handle)), m_slotAcquires[0], m_slotAcquires[1], m_slotReleases[0], m_slotReleases[1], m_slotReclaims);
             return false;
         }
         auto& slot = m_slots[static_cast<size_t>(slotIndex)];
@@ -438,6 +458,7 @@ struct MediaPlayerPrivateGStreamer::WCVideoFrameBridge {
     // slot is the only way to tell those apart from one log line.
     unsigned m_slotAcquires[2] { 0, 0 };
     unsigned m_slotReleases[2] { 0, 0 };
+    unsigned m_slotReclaims { 0 };
     ID3D11Device* device { nullptr };
     ID3D11DeviceContext* context { nullptr };
     ID3D11Texture2D* sharedTexture { nullptr };

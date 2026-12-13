@@ -369,7 +369,8 @@ struct MediaPlayerPrivateGStreamer::WCVideoFrameBridge {
                 ++m_slotAcquires[candidate];
             }
         }
-        if (slotIndex < 0 && !mutexFree) {
+        static const bool reclaimDisabled = getenv("WEBKIT_BRIDGE_NO_RECLAIM");
+        if (slotIndex < 0 && !mutexFree && !reclaimDisabled) {
             // a slot is handed over by releasing key 1, and the reader only ever opens the newest handle, so a
             // handoff the reader never took leaves that slot offered at key 1 and refusing the writer forever:
             // one skipped slot costs half the handoff and that is exactly what a collapse to 16 copies a second

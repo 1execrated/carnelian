@@ -819,11 +819,9 @@ void WCVideoLayer::paintToTextureMapper(WebCore::TextureMapper& textureMapper, c
             releasePlanes();
             auto b = MonotonicTime::now();
             impl.context->CopySubresourceRegion(impl.twin, 0, 0, 0, 0, impl.externalTexture, 0, nullptr);
+            impl.context->Flush();
             auto c = MonotonicTime::now();
             if (impl.externalMutex) {
-                // release before the flush: the keyed mutex orders the copy against the writer on the gpu, so
-                // the flush is not needed for correctness, and holding the key across it costs the writer every
-                // frame this submit waits for. measured with the flush inside the hold: 318 refusals of 437.
                 HRESULT readerReleaseResult = impl.externalMutex->ReleaseSync(0);
                 ++impl.externalReleaseCount;
                 if (FAILED(readerReleaseResult)) {
@@ -831,7 +829,6 @@ void WCVideoLayer::paintToTextureMapper(WebCore::TextureMapper& textureMapper, c
                     externalSourceLog("compositor release failed hr=0x%08lx\n", static_cast<unsigned long>(readerReleaseResult));
                 }
             }
-            impl.context->Flush();
             auto d = MonotonicTime::now();
             holdMs = (d - holdStart).milliseconds();
             if (!bindPlanes()) {

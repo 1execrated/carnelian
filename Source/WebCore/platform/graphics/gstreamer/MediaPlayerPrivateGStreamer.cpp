@@ -371,7 +371,7 @@ struct MediaPlayerPrivateGStreamer::WCVideoFrameBridge {
             auto waited = (WTF::MonotonicTime::now() - start).milliseconds();
             ++m_acquireBusyCount;
             if (waited > 5 || !(m_acquireBusyCount % 30))
-                stage2BridgeLog("acquire busy count=%u waited=%.1f ms calls=%u ok=%u hr=0x%08lx deviceRemoved=0x%08lx\n", m_acquireBusyCount, waited, m_callCount, m_pushCount, static_cast<unsigned long>(acquireResult), static_cast<unsigned long>(device ? device->GetDeviceRemovedReason() : 0));
+                stage2BridgeLog("acquire busy count=%u waited=%.1f ms calls=%u ok=%u hr=0x%08lx deviceRemoved=0x%08lx slotMutex=%p/%p slotHandle=%llu/%llu\n", m_acquireBusyCount, waited, m_callCount, m_pushCount, static_cast<unsigned long>(acquireResult), static_cast<unsigned long>(device ? device->GetDeviceRemovedReason() : 0), (void*)m_slots[0].mutex, (void*)m_slots[1].mutex, static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(m_slots[0].handle)), static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(m_slots[1].handle)));
             return false;
         }
         auto& slot = m_slots[static_cast<size_t>(slotIndex)];
@@ -5067,6 +5067,34 @@ void MediaPlayerPrivateGStreamer::checkWCBridgeProgress()
         m_wcFrameBridge->m_pushCount, m_wcFrameBridge->m_callCount,
         gst_element_state_get_name(pipelineState), gst_element_state_get_name(pending),
         gst_element_state_get_name(sinkState), position.toDouble(), duration().toDouble());
+    // repair what the log just described, bounded to one attempt every two seconds so a stream that is
+    // genuinely dead cannot spin the pipeline. the first attempt asks for PLAYING, which fixes the PAUSED at
+    // zero shape; the second adds a flush seek, which is the only thing that moves a sink that stopped pulling.
+    // WEBKIT_LOOP_REPAIR_OFF keeps the old observe-only behaviour for bisecting.
+    static const bool repairDisabled = getenv("WEBKIT_LOOP_REPAIR_OFF");
+    RefPtr repairPlayer = m_player.get();
+    if (repairDisabled || !repairPlayer || !repairPlayer->isLooping() || !m_playbackRate)
+        return;
+    if (m_wcLastRepair && now - m_wcLastRepair < 2_s)
+        return;
+    m_wcLastRepair = now;
+    ++m_wcRepairCount;
+    ++m_wcRepairAttempts;
+    stage2BridgeLog("stall repair #%u attempt=%u pipeline=%s position=%.2f seeking=%d pendingSeek=%d\n",
+        m_wcRepairCount, m_wcRepairAttempts, gst_element_state_get_name(pipelineState),
+        position.toDouble(), m_isSeeking ? 1 : 0, m_isSeekPending ? 1 : 0);
+    m_isEndReached = false;
+    if (m_isSeekPending && !m_isSeeking) {
+        m_isSeekPending = false;
+        finishSeek();
+    }
+    if (m_wcRepairAttempts > 1) {
+        // a sink that stopped pulling does not come back from a state request alone: a flush seek resets
+        // the pipeline the same way the loop boundary does, which is the only request known to move it.
+        if (doSeek(SeekTarget { position }, m_playbackRate))
+            m_wcRepairAttempts = 0;
+    }
+    changePipelineState(GST_STATE_PLAYING);
 #endif
 }
 

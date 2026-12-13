@@ -762,7 +762,7 @@ void WCVideoLayer::paintToTextureMapper(WebCore::TextureMapper& textureMapper, c
                     impl.externalMutex->ReleaseSync(0);
                     externalSourceLog("drained the mutex after %u misses\n", impl.externalMissCount);
                 } else if (!(impl.externalMissCount % 300)) {
-                    externalSourceLog("drain refused hr=0x%08lx after %u misses\n", static_cast<unsigned long>(drainResult), impl.externalMissCount);
+                    externalSourceLog("drain refused hr=0x%08lx after %u misses mutex=%p handle=%llu open=%llu pending=%llu\n", static_cast<unsigned long>(drainResult), impl.externalMissCount, (void*)impl.externalMutex, static_cast<unsigned long long>(impl.openHandle), static_cast<unsigned long long>(impl.openHandle), static_cast<unsigned long long>(impl.pendingHandle));
                 }
             }
             // a shared handle names a texture, it is not an identity: the runtime hands the same value to a

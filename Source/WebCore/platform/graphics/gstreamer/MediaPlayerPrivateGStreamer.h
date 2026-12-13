@@ -486,6 +486,12 @@ protected:
     unsigned m_wcStallLastPush { 0 };
     MonotonicTime m_wcStallLastProgress;
     bool m_wcStallLogged { false };
+    // the loop wedge leaves a looping player with either a PAUSED pipeline at zero after a seek that never
+    // completed, or a PLAYING pipeline whose sink stopped pulling. both answer to the same bounded repair,
+    // and the counters are the honest part: a repair that fires often means the race is still there.
+    MonotonicTime m_wcLastRepair;
+    unsigned m_wcRepairCount { 0 };
+    unsigned m_wcRepairAttempts { 0 };
     bool m_wcGpuTextureRequested { false };
 #endif
 

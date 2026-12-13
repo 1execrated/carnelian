@@ -85,6 +85,10 @@ private:
     bool m_usesOffscreenRendering;
     // set on the caller's thread and cleared on the graphics queue, a plain bool lost requests
     std::atomic<bool> m_repaintScheduled { false };
+    // a repaint request that arrives while a dispatch is still waiting in the queue is a frame somebody
+    // asked for. dropping it cost half the presents at 60 fps, so it is remembered and answered with one
+    // more repaint after the current one.
+    std::atomic<bool> m_repaintWanted { false };
     // stage 3 present tick state, only used when WEBKIT_STAGE3_PRESENT_TICK is set
     bool m_presentTickTest { false };
     std::atomic<bool> m_presentTickRunning { false };

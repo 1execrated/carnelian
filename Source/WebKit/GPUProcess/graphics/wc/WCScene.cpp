@@ -258,6 +258,12 @@ void WCScene::startPresentTick()
 #endif
 }
 
+// a repaint that never runs because a previous one was still flagged looks, from the outside, exactly like a
+// repaint nobody asked for. counting arrivals, drops and runs tells those apart.
+static unsigned s_repaintRequests = 0;
+static unsigned s_repaintDropped = 0;
+static unsigned s_repaintsRan = 0;
+
 void WCScene::scheduleRepaint()
 {
     if (!m_hasFrameState)
@@ -270,13 +276,22 @@ void WCScene::scheduleRepaint()
             SetEvent(static_cast<HANDLE>(m_presentTickEvent));
         return;
     }
-    if (m_repaintScheduled.exchange(true))
+    ++s_repaintRequests;
+    m_repaintWanted = true;
+    if (m_repaintScheduled.exchange(true)) {
+        ++s_repaintDropped;
         return;
+    }
     // the scene and its gl context live on the streaming work queue, not the main thread, a repaint
     // from any other thread fails eglMakeCurrent with EGL_BAD_ACCESS.
     remoteGraphicsStreamWorkQueue().dispatch([this] {
-        m_repaintScheduled.store(false);
+        m_repaintWanted = false;
         repaintLastFrame();
+        m_repaintScheduled.store(false);
+        // anything that arrived while this dispatch waited in the queue is answered with one more repaint,
+        // which is the newest frame rather than a lost one.
+        if (m_repaintWanted.exchange(false))
+            scheduleRepaint();
     });
 }
 
@@ -295,6 +310,7 @@ static void primaryDisplayInfo(WebCore::IntSize& size, double& hz)
 void WCScene::repaintLastFrame()
 {
     m_presentPaintInFlight = false;
+    ++s_repaintsRan;
     static const bool presentLogEnabled = getenv("WEBKIT_PRESENT_LOG");
     static unsigned s_repaintCount = 0;
     ++s_repaintCount;
@@ -383,9 +399,10 @@ void WCScene::repaintLastFrame()
             primaryDisplayInfo(panelSize, panelHz);
             static const char* panelLabel = getenv("WEBKIT_PRESENT_PANEL");
             if (FILE* file = fopen("M:/logs/scene-repaints.txt", "a")) {
-                fprintf(file, "present n=%u rate=%.1f/s interval=%d panel=%s(box) %dx%d @%.0f hz | total p50=%.2f p90=%.2f | paint p50=%.2f | swap p50=%.2f p90=%.2f max=%.2f\n",
+                fprintf(file, "present n=%u rate=%.1f/s interval=%d panel=%s(box) %dx%d @%.0f hz | req=%u dropped=%u ran=%u | total p50=%.2f p90=%.2f | paint p50=%.2f | swap p50=%.2f p90=%.2f max=%.2f\n",
                     static_cast<unsigned>(s_repaintCount), presentsPerSecond, m_context->swapInterval(),
                     panelLabel ? panelLabel : "primary", panelSize.width(), panelSize.height(), panelHz,
+                    s_repaintRequests, s_repaintDropped, s_repaintsRan,
                     at(samples, 0.50), at(samples, 0.90),
                     at(paints, 0.50), at(swaps, 0.50), at(swaps, 0.90), swaps.last());
                 fclose(file);

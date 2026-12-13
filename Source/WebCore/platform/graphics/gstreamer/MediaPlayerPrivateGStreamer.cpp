@@ -191,10 +191,13 @@ struct MediaPlayerPrivateGStreamer::WCVideoFrameBridge {
         if (!sourceDevice)
             return false;
 
+        // log the device the frame came from, not ours: ours is null on the first call and right
+        // after a reset, and dereferencing it there took the whole web process down when youtube
+        // switched rendition and the decoder handed over a frame from a different device.
         static ID3D11Device* s_loggedDevice = nullptr;
-        if (device != s_loggedDevice) {
-            s_loggedDevice = device;
-            stage2BridgeLog("bridge device %p (removed=0x%08lx)\n", (void*)device, static_cast<unsigned long>(device->GetDeviceRemovedReason()));
+        if (sourceDevice != s_loggedDevice) {
+            s_loggedDevice = sourceDevice;
+            stage2BridgeLog("bridge device %p (removed=0x%08lx)\n", (void*)sourceDevice, static_cast<unsigned long>(sourceDevice->GetDeviceRemovedReason()));
         }
         if (device == sourceDevice && width == sourceDesc.Width && height == sourceDesc.Height)
             return sourceDevice->Release(), true;

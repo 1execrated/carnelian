@@ -164,18 +164,6 @@ struct MediaPlayerPrivateGStreamer::WCVideoFrameBridge {
 
     void reset()
     {
-        for (auto& slot : slots) {
-            if (slot.mutex) {
-                slot.mutex->Release();
-                slot.mutex = nullptr;
-            }
-            if (slot.texture) {
-                slot.texture->Release();
-                slot.texture = nullptr;
-            }
-            slot.handle = nullptr;
-        }
-        m_slotCursor = 0;
         if (keyedMutex) {
             keyedMutex->Release();
             keyedMutex = nullptr;
@@ -265,32 +253,27 @@ struct MediaPlayerPrivateGStreamer::WCVideoFrameBridge {
         // shared and shared keyed mutex are mutually exclusive, only the keyed mutex variant is valid
         // and it is also the one that gives a GetSharedHandle usable by another process.
         desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
-        for (auto& slot : slots) {
-            if (FAILED(device->CreateTexture2D(&desc, nullptr, &slot.texture)) || !slot.texture) {
-                stage2BridgeLog("bridge texture create failed hr=0x%08lx deviceRemoved=0x%08lx
-", static_cast<unsigned long>(device->GetDeviceRemovedReason()), static_cast<unsigned long>(device->GetDeviceRemovedReason()));
-                reset();
-                return false;
-            }
-            IDXGIResource* dxgiResource = nullptr;
-            if (FAILED(slot.texture->QueryInterface(__uuidof(IDXGIResource), reinterpret_cast<void**>(&dxgiResource))) || !dxgiResource) {
-                reset();
-                return false;
-            }
-            HRESULT hr = dxgiResource->GetSharedHandle(&slot.handle);
-            dxgiResource->Release();
-            if (FAILED(hr) || !slot.handle) {
-                stage2BridgeLog("bridge GetSharedHandle failed hr=0x%08lx deviceRemoved=0x%08lx
-", static_cast<unsigned long>(hr), static_cast<unsigned long>(device->GetDeviceRemovedReason()));
-                reset();
-                return false;
-            }
-            if (FAILED(slot.texture->QueryInterface(__uuidof(IDXGIKeyedMutex), reinterpret_cast<void**>(&slot.mutex))) || !slot.mutex) {
-                reset();
-                return false;
-            }
+        if (FAILED(device->CreateTexture2D(&desc, nullptr, &sharedTexture)) || !sharedTexture) {
+            stage2BridgeLog("bridge texture create failed hr=0x%08lx deviceRemoved=0x%08lx\n", static_cast<unsigned long>(device->GetDeviceRemovedReason()), static_cast<unsigned long>(device->GetDeviceRemovedReason()));
+            reset();
+            return false;
         }
-        sharedHandle = slots[0].handle;
+        IDXGIResource* dxgiResource = nullptr;
+        if (FAILED(sharedTexture->QueryInterface(__uuidof(IDXGIResource), reinterpret_cast<void**>(&dxgiResource))) || !dxgiResource) {
+            reset();
+            return false;
+        }
+        HRESULT hr = dxgiResource->GetSharedHandle(&sharedHandle);
+        dxgiResource->Release();
+        if (FAILED(hr) || !sharedHandle) {
+            stage2BridgeLog("bridge GetSharedHandle failed hr=0x%08lx deviceRemoved=0x%08lx\n", static_cast<unsigned long>(hr), static_cast<unsigned long>(device->GetDeviceRemovedReason()));
+            reset();
+            return false;
+        }
+        if (FAILED(sharedTexture->QueryInterface(__uuidof(IDXGIKeyedMutex), reinterpret_cast<void**>(&keyedMutex))) || !keyedMutex) {
+            reset();
+            return false;
+        }
         width = sourceDesc.Width;
         height = sourceDesc.Height;
         format = sourceDesc.Format;
@@ -299,62 +282,40 @@ struct MediaPlayerPrivateGStreamer::WCVideoFrameBridge {
 
     bool push(ID3D11Texture2D* source, uint32_t subresource)
     {
-        if (!context)
+        if (!context || !sharedTexture || !keyedMutex)
             return false;
         auto start = WTF::MonotonicTime::now();
-
-        // the gpu owned texture is one texture with one keyed mutex, there is nothing to alternate
-        if (sharedTexture && keyedMutex) {
-            HRESULT acquireResult = keyedMutex->AcquireSync(0, 0);
-            if (acquireResult != S_OK) {
-                if (!(m_acquireBusyCount++ % 120))
-                    stage2BridgeLog("acquire busy count=%u calls=%u ok=%u hr=0x%08lx
-", m_acquireBusyCount, m_callCount, m_pushCount, static_cast<unsigned long>(acquireResult));
-                return false;
-            }
-            context->CopySubresourceRegion(sharedTexture, 0, 0, 0, 0, source, subresource, nullptr);
-            keyedMutex->ReleaseSync(1);
-            sequence++;
-            m_pushCount++;
-            return true;
+        // this runs on the gstreamer streaming thread, not the web process main thread (triggerRepaint
+        // asserts !isMainThread), so waiting briefly here costs a frame of decode headroom rather than
+        // blocking page work. the old zero timeout dropped about half of all 4k60 frames when the
+        // compositor held the texture. WEBKIT_BRIDGE_ACQUIRE_MS makes the wait configurable so the
+        // drop rate can be measured rather than assumed.
+        static const DWORD acquireTimeoutMs = [] {
+            auto* value = getenv("WEBKIT_BRIDGE_ACQUIRE_MS");
+            return value ? static_cast<DWORD>(atoi(value)) : 0;
+        }();
+        auto acquireStart = WTF::MonotonicTime::now();
+        HRESULT acquireResult = keyedMutex->AcquireSync(0, acquireTimeoutMs);
+        if (acquireResult != S_OK) {
+            auto waited = (WTF::MonotonicTime::now() - acquireStart).milliseconds();
+            if (waited > 5 || !(m_acquireBusyCount++ % 120))
+                stage2BridgeLog("acquire busy count=%u waited=%.1f ms calls=%u ok=%u hr=0x%08lx\n", m_acquireBusyCount, waited, m_callCount, m_pushCount, static_cast<unsigned long>(acquireResult));
+            return false;
         }
-
-        // two textures take turns. a frame the compositor is still painting holds one keyed mutex, so
-        // the decoder writes the other and announces that handle instead of waiting for the paint. with
-        // one texture the presented rate is the paint rate, which is what capped 4k at twenty frames.
-        for (int attempt = 0; attempt < 2; attempt++) {
-            auto& slot = slots[(m_slotCursor + attempt) % 2];
-            if (!slot.texture || !slot.mutex)
-                return false;
-            HRESULT acquireResult = slot.mutex->AcquireSync(0, 0);
-            if (acquireResult != S_OK) {
-                if (!(m_acquireBusyCount++ % 120))
-                    stage2BridgeLog("acquire busy count=%u calls=%u ok=%u hr=0x%08lx
-", m_acquireBusyCount, m_callCount, m_pushCount, static_cast<unsigned long>(acquireResult));
-                continue;
-            }
-            context->CopySubresourceRegion(slot.texture, 0, 0, 0, 0, source, subresource, nullptr);
-            slot.mutex->ReleaseSync(1);
-            m_slotCursor = (m_slotCursor + attempt + 1) % 2;
-            sequence++;
-            sharedHandle = slot.handle;
-            auto total = (WTF::MonotonicTime::now() - start).milliseconds();
-            m_pushCount++;
-            if (!(m_pushCount % 60))
-                stage2BridgeLog("bridge calls=%u ok=%u acquireFail=%u total=%.1f slot=%d handle=%llu
-", m_callCount, m_pushCount, m_acquireBusyCount, total, m_slotCursor, static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(slot.handle)));
-            return true;
-        }
-        return false;
+        auto copyStart = WTF::MonotonicTime::now();
+        context->CopySubresourceRegion(sharedTexture, 0, 0, 0, 0, source, subresource, nullptr);
+        auto copyDone = WTF::MonotonicTime::now();
+        // no per frame flush, release sync on the keyed mutex is what orders the gpu work for the reader
+        auto flushDone = WTF::MonotonicTime::now();
+        keyedMutex->ReleaseSync(1);
+        sequence++;
+        auto total = (WTF::MonotonicTime::now() - start).milliseconds();
+        m_pushCount++;
+        if (!(m_pushCount % 60))
+            stage2BridgeLog("bridge calls=%u ok=%u acquireFail=%u total=%.1f copy=%.1f\n", m_callCount, m_pushCount, m_acquireBusyCount, total, (copyDone - copyStart).milliseconds());
+        return true;
     }
 
-    struct Slot {
-        ID3D11Texture2D* texture { nullptr };
-        IDXGIKeyedMutex* mutex { nullptr };
-        HANDLE handle { nullptr };
-    };
-    Slot slots[2];
-    int m_slotCursor { 0 };
     ID3D11Device* device { nullptr };
     ID3D11DeviceContext* context { nullptr };
     ID3D11Texture2D* sharedTexture { nullptr };

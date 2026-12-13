@@ -260,6 +260,14 @@ void WCScene::startPresentTick()
 
 // a repaint that never runs because a previous one was still flagged looks, from the outside, exactly like a
 // repaint nobody asked for. counting arrivals, drops and runs tells those apart.
+// every update runs on the same streaming work queue that presents frames, so how long one takes is a frame
+// the scene cannot present. measured next to the present line because the two numbers are only meaningful
+// together.
+static unsigned s_updateCount = 0;
+static double s_updateLastMs = 0;
+static double s_updateMaxMs = 0;
+static double s_updateTotalMs = 0;
+
 static unsigned s_repaintRequests = 0;
 static unsigned s_repaintDropped = 0;
 static unsigned s_repaintsRan = 0;
@@ -399,10 +407,11 @@ void WCScene::repaintLastFrame()
             primaryDisplayInfo(panelSize, panelHz);
             static const char* panelLabel = getenv("WEBKIT_PRESENT_PANEL");
             if (FILE* file = fopen("M:/logs/scene-repaints.txt", "a")) {
-                fprintf(file, "present n=%u rate=%.1f/s interval=%d panel=%s(box) %dx%d @%.0f hz | req=%u dropped=%u ran=%u | total p50=%.2f p90=%.2f | paint p50=%.2f | swap p50=%.2f p90=%.2f max=%.2f\n",
+                fprintf(file, "present n=%u rate=%.1f/s interval=%d panel=%s(box) %dx%d @%.0f hz | req=%u dropped=%u ran=%u | updates=%u %.1f/%.1f/%.1f ms total/max/last | total p50=%.2f p90=%.2f | paint p50=%.2f | swap p50=%.2f p90=%.2f max=%.2f\n",
                     static_cast<unsigned>(s_repaintCount), presentsPerSecond, m_context->swapInterval(),
                     panelLabel ? panelLabel : "primary", panelSize.width(), panelSize.height(), panelHz,
                     s_repaintRequests, s_repaintDropped, s_repaintsRan,
+                    s_updateCount, s_updateTotalMs, s_updateMaxMs, s_updateLastMs,
                     at(samples, 0.50), at(samples, 0.90),
                     at(paints, 0.50), at(swaps, 0.50), at(swaps, 0.90), swaps.last());
                 fclose(file);
@@ -416,12 +425,28 @@ void WCScene::repaintLastFrame()
 
 std::optional<UpdateInfo> WCScene::update(WCUpdateInfo&& update)
 {
+    auto updateStarted = MonotonicTime::now();
+    struct UpdateTimer {
+        MonotonicTime started;
+        ~UpdateTimer()
+        {
+            auto elapsed = (MonotonicTime::now() - started).milliseconds();
+            ++s_updateCount;
+            s_updateLastMs = elapsed;
+            s_updateTotalMs += elapsed;
+            s_updateMaxMs = std::max(s_updateMaxMs, elapsed);
+        }
+    } updateTimer { updateStarted };
     if (!m_context->makeContextCurrent())
         return std::nullopt;
 #if USE(GSTREAMER)
     auto frameStart = MonotonicTime::now();
 #endif
-    m_textureMapper->releaseUnusedTexturesNow();
+    // releasing unused textures on the queue that presents frames is the suspect for the 36 ms an update costs:
+    // WEBKIT_NO_TEXTURE_RELEASE skips it so the cost can be attributed instead of assumed.
+    static const bool skipTextureRelease = getenv("WEBKIT_NO_TEXTURE_RELEASE");
+    if (!skipTextureRelease)
+        m_textureMapper->releaseUnusedTexturesNow();
 
     for (auto id : update.addedLayers) {
         auto layer = makeUnique<Layer>(*this);

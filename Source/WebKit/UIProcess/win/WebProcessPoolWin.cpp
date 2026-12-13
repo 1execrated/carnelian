@@ -82,6 +82,14 @@ void WebProcessPool::platformInitialize(NeedsGlobalStaticInitialization)
                 processIDs.append(processID);
         }
         return processIDs;
+    }, [this]() {
+        // the acting half of the budget: a browser that is over it asks every web process to drop what it can
+        // rebuild. the gpu process is deliberately not asked, because what it holds is the frames on screen
+        // and releasing those is a dropped frame, not a saved megabyte.
+        for (auto& process : m_processes) {
+            if (process->state() == AuxiliaryProcessProxy::State::Running)
+                process->releaseMemory([] { });
+        }
     });
 
 #if ENABLE(REMOTE_INSPECTOR)

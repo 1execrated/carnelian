@@ -352,6 +352,11 @@ public:
     WEBCORE_EXPORT void setBufferingPolicy(BufferingPolicy);
     NODELETE WEBCORE_EXPORT BufferingPolicy bufferingPolicy() const;
     WEBCORE_EXPORT void purgeBufferedDataIfPossible();
+    // called by a page that is over the browser's own memory ceiling and is not visible: the pressure
+    // gate in purgeBufferedDataIfPossible exists for system pressure, and an explicit ceiling request is
+    // the same thing one level up, so it must not be answered with a silent no-op.
+    WEBCORE_EXPORT void purgeBufferedDataForMemoryCeiling();
+    void purgeBufferedData(bool forcedByCeiling);
 
 #if ENABLE(MEDIA_STATISTICS)
 // Statistics

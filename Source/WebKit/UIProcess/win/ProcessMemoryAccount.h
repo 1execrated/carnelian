@@ -30,8 +30,12 @@ namespace WebKit {
 class ProcessMemoryAccount {
 public:
     using ProcessIdentityProvider = Function<Vector<ProcessID>()>;
+    // called when the summed private working set has been over the ceiling for two samples in a row, at most
+    // once every 30 seconds. this is the acting half of the budget: measuring a 944 mb browser and logging
+    // the number changes nothing about the 944 mb.
+    using PressureHandler = Function<void()>;
 
-    static void startIfEnabled(ProcessIdentityProvider&&);
+    static void startIfEnabled(ProcessIdentityProvider&&, PressureHandler&&);
     static void stop();
 };
 

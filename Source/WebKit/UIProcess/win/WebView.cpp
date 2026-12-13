@@ -847,6 +847,8 @@ void WebView::setIsInWindow(bool isInWindow)
 
 void WebView::setIsVisible(bool isVisible)
 {
+    if (m_isVisible == isVisible)
+        return;
     m_isVisible = isVisible;
     if (m_page)
         m_page->activityStateDidChange(ActivityState::IsVisible);
@@ -921,6 +923,19 @@ void WebView::windowReceivedMessage(HWND, UINT message, WPARAM wParam, LPARAM)
     switch (message) {
     case WM_NCACTIVATE:
         updateActiveStateSoon();
+        break;
+    case WM_SIZE:
+        // the web view is a child of a window the browser owns, and a child gets no message when its parent is
+        // minimised, which is why this listener exists. without this a minimised window kept a page that
+        // believed it was visible: it kept painting, kept its decoded frames and never qualified as a
+        // background page for the memory ceiling (measured: isVisible stayed 1 with the window iconic).
+        if (wParam == SIZE_MINIMIZED)
+            setIsVisible(false);
+        else if ((wParam == SIZE_RESTORED || wParam == SIZE_MAXIMIZED) && IsWindowVisible(static_cast<HWND>(m_topLevelParentWindow)))
+            setIsVisible(true);
+        break;
+    case WM_SHOWWINDOW:
+        setIsVisible(wParam && IsWindowVisible(static_cast<HWND>(m_topLevelParentWindow)));
         break;
     case WM_SETTINGCHANGE:
         break;

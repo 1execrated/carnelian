@@ -423,6 +423,11 @@ public:
 
     SystemMemoryPressureStatus memoryPressureStatus() const { return m_memoryPressureStatus; }
     void memoryPressureStatusChanged(SystemMemoryPressureStatus);
+    // asks the web process to run its critical memory pressure response: caches, the js heap, jit code and
+    // whatever the page can rebuild. the ceiling policy in ProcessMemoryAccount calls this when the summed
+    // private working set stays over the budget. ReleaseMemory already existed; nothing in the ui process
+    // called it on windows.
+    void releaseMemory(CompletionHandler<void()>&&);
 
 #if ENABLE(WEB_PROCESS_SUSPENSION_DELAY)
     void updateWebProcessSuspensionDelay();

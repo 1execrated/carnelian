@@ -105,8 +105,9 @@ std::optional<ProcessMemory> memoryForProcess(ProcessID processID)
 
 class Sampler {
 public:
-    Sampler(ProcessMemoryAccount::ProcessIdentityProvider&& provider, String&& logPath, size_t ceilingBytes, Seconds interval)
+    Sampler(ProcessMemoryAccount::ProcessIdentityProvider&& provider, ProcessMemoryAccount::PressureHandler&& pressureHandler, String&& logPath, size_t ceilingBytes, Seconds interval)
         : m_provider(WTF::move(provider))
+        , m_pressureHandler(WTF::move(pressureHandler))
         , m_logPath(WTF::move(logPath))
         , m_ceilingBytes(ceilingBytes)
         , m_interval(interval)
@@ -153,16 +154,38 @@ public:
         // the 1 gb ceiling is summed private working set: total working set counts every process's shared
         // pages again and reads a browser holding 640 mb of its own as over budget.
         bool overCeiling = m_ceilingBytes && totalPrivateWorkingSet > m_ceilingBytes;
-        fprintf(file, "t=%.0f total_ws=%zu privWS=%zu commit=%zu procs=%u failed=%u over=%d ceiling_mb=%zu detail=[%s]\n",
+
+        // the policy, which is the half this file did not have. one sample over the ceiling is noise, two in
+        // a row is a browser that will not come back under it by itself. frees are not free either, so a
+        // release runs at most once every thirty seconds: asking every process to drop its caches while a
+        // video plays costs a refill, and a browser that spends its time refilling is slower, not smaller.
+        bool released = false;
+        auto pressureTime = MonotonicTime::now();
+        if (overCeiling)
+            ++m_consecutiveOverCeiling;
+        else
+            m_consecutiveOverCeiling = 0;
+        if (m_consecutiveOverCeiling >= 2 && m_pressureHandler
+            && (m_lastReleaseTime.isNaN() || pressureTime - m_lastReleaseTime > 30_s)) {
+            m_lastReleaseTime = pressureTime;
+            released = true;
+            m_pressureHandler();
+        }
+
+        fprintf(file, "t=%.0f total_ws=%zu privWS=%zu commit=%zu procs=%u failed=%u over=%d ceiling_mb=%zu released=%d detail=[%s]\n",
             MonotonicTime::now().secondsSinceEpoch().milliseconds() / 1000.0,
             totalWorkingSet / (1024 * 1024), totalPrivateWorkingSet / (1024 * 1024),
             totalCommit / (1024 * 1024), processCount, failureCount, overCeiling ? 1 : 0, m_ceilingBytes / (1024 * 1024),
+            released ? 1 : 0,
             reinterpret_cast<const char*>(detail.toString().utf8().data()));
         fclose(file);
     }
 
 private:
     ProcessMemoryAccount::ProcessIdentityProvider m_provider;
+    ProcessMemoryAccount::PressureHandler m_pressureHandler;
+    unsigned m_consecutiveOverCeiling { 0 };
+    MonotonicTime m_lastReleaseTime;
     String m_logPath;
     size_t m_ceilingBytes { 0 };
     Seconds m_interval;
@@ -171,7 +194,7 @@ private:
 
 } // namespace
 
-void ProcessMemoryAccount::startIfEnabled(ProcessIdentityProvider&& provider)
+void ProcessMemoryAccount::startIfEnabled(ProcessIdentityProvider&& provider, PressureHandler&& pressureHandler)
 {
     auto* logSetting = getenv("WEBKIT_PROCESS_MEMORY_LOG");
     if (!logSetting || !*logSetting)
@@ -184,7 +207,7 @@ void ProcessMemoryAccount::startIfEnabled(ProcessIdentityProvider&& provider)
     if (auto* limitSetting = getenv("WEBKIT_PROCESS_MEMORY_LIMIT_MB"))
         ceilingBytes = static_cast<size_t>(atoi(limitSetting)) * 1024 * 1024;
 
-    static Sampler* sampler = new Sampler(WTF::move(provider), WTF::move(path), ceilingBytes, 15_s);
+    static Sampler* sampler = new Sampler(WTF::move(provider), WTF::move(pressureHandler), WTF::move(path), ceilingBytes, 15_s);
     UNUSED_PARAM(sampler);
 }
 

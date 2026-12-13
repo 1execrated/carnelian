@@ -750,6 +750,7 @@ public:
     void didCompleteRenderingFrame();
 
     void releaseMemory(WTF::Critical);
+    void purgeBufferedMediaDataForMemoryCeiling();
     NODELETE void willDestroyDecodedDataForAllImages();
 
     NODELETE unsigned remoteImagesCountForTesting() const;

@@ -10246,6 +10246,17 @@ void HTMLMediaElement::setBufferingPolicy(BufferingPolicy policy)
 void HTMLMediaElement::purgeBufferedDataIfPossible()
 {
     HTMLMEDIAELEMENT_RELEASE_LOG(PurgeBufferedDataIfPossible);
+    purgeBufferedData(false);
+}
+
+void HTMLMediaElement::purgeBufferedDataForMemoryCeiling()
+{
+    HTMLMEDIAELEMENT_RELEASE_LOG(PurgeBufferedDataIfPossible);
+    purgeBufferedData(true);
+}
+
+void HTMLMediaElement::purgeBufferedData(bool forcedByCeiling)
+{
 
     bool isPausedOrMSE = [&] {
 #if ENABLE(MEDIA_SOURCE)
@@ -10258,7 +10269,7 @@ void HTMLMediaElement::purgeBufferedDataIfPossible()
     if (!isPausedOrMSE)
         return;
 
-    if (!MemoryPressureHandler::singleton().isUnderMemoryPressure() && protect(mediaSession())->preferredBufferingPolicy() == BufferingPolicy::Default)
+    if (!forcedByCeiling && !MemoryPressureHandler::singleton().isUnderMemoryPressure() && protect(mediaSession())->preferredBufferingPolicy() == BufferingPolicy::Default)
         return;
 
     if (isPlayingToExternalTarget()) {

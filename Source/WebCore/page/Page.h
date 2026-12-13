@@ -860,6 +860,9 @@ public:
     OptionSet<ActivityState> activityState() const { return m_activityState; }
 
     NODELETE bool isWindowActive() const;
+    // the browser is over its own memory ceiling and this page is not the one being looked at, so its
+    // buffered media may be dropped even though no system pressure was reported.
+    WEBCORE_EXPORT void purgeBufferedMediaDataForMemoryCeiling();
     NODELETE WEBCORE_EXPORT bool isVisibleAndActive() const;
     WEBCORE_EXPORT void setIsVisible(bool);
     WEBCORE_EXPORT void setIsPrerender();

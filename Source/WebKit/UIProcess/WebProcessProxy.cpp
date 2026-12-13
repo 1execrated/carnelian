@@ -2732,6 +2732,11 @@ void WebProcessProxy::logDiagnosticMessageForResourceLimitTermination(const Stri
     }
 }
 
+void WebProcessProxy::releaseMemory(CompletionHandler<void()>&& completionHandler)
+{
+    sendWithAsyncReply(Messages::WebProcess::ReleaseMemory(), WTF::move(completionHandler), 0, { }, ShouldStartProcessThrottlerActivity::No);
+}
+
 void WebProcessProxy::memoryPressureStatusChanged(SystemMemoryPressureStatus status)
 {
     m_memoryPressureStatus = status;

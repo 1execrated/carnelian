@@ -3800,6 +3800,18 @@ bool Page::isWindowActive() const
     return m_activityState.contains(ActivityState::WindowIsActive);
 }
 
+void Page::purgeBufferedMediaDataForMemoryCeiling()
+{
+#if ENABLE(VIDEO)
+    // the media elements are owned by documents, so the page filter keeps a background tab from touching a
+    // player that belongs to another page in the same process.
+    for (auto& mediaElement : HTMLMediaElement::allMediaElements()) {
+        if (mediaElement->document().page() == this)
+            mediaElement->purgeBufferedDataForMemoryCeiling();
+    }
+#endif
+}
+
 void Page::setIsVisible(bool isVisible)
 {
     auto state = m_activityState;

@@ -26,6 +26,8 @@
 #include "config.h"
 #include "WebProcess.h"
 
+#include <cstdio>
+
 #include "APIFrameHandle.h"
 #include "APIPageHandle.h"
 #include "AudioMediaStreamTrackRendererInternalUnitManager.h"
@@ -1944,10 +1946,44 @@ void WebProcess::pageActivityStateDidChange(PageIdentifier, OptionSet<WebCore::A
 void WebProcess::releaseMemory(CompletionHandler<void()>&& completionHandler)
 {
     WEBPROCESS_RELEASE_LOG(ProcessSuspension, "releaseMemory: BEGIN");
+#if PLATFORM(WIN)
+    // the ui process rate limits this to one per 30 s, so a single line per call
+    // is cheap. private working set before and after is the only honest way to
+    // say whether a release gives anything back, and the line doubles as proof
+    // that the message arrived at all.
+    size_t privateBeforeMB = WTF::memoryFootprint() / (1024 * 1024);
+#endif
     SetForScope allowExitScope(m_allowExitOnMemoryPressure, false);
-    MemoryPressureHandler::singleton().releaseMemory(Critical::Yes, Synchronous::Yes);
-    for (auto& page : m_pageMap.values())
+    auto& memoryPressureHandler = MemoryPressureHandler::singleton();
+    // roadmap c2 order: a background page gets the critical release and, because it is not the page being
+    // looked at, its buffered media is dropped too; the visible page only ever gets the conservative release
+    // that drops decoded images and collects garbage underneath the frame it is drawing. the foreground tab
+    // is never the one that pays for another tab's memory.
+    unsigned visiblePages = 0;
+    unsigned backgroundPages = 0;
+    for (auto& page : m_pageMap.values()) {
+        if (page->isVisible()) {
+            ++visiblePages;
+            page->releaseMemory(Critical::No);
+            continue;
+        }
+        ++backgroundPages;
         page->releaseMemory(Critical::Yes);
+        page->purgeBufferedMediaDataForMemoryCeiling();
+    }
+    // the process wide half still runs, and it is the half that collects garbage and drops jit code. it is
+    // conservative whenever a visible page lives here, for the same reason.
+    MemoryPressureHandler::singleton().releaseMemory(visiblePages ? Critical::No : Critical::Yes, Synchronous::Yes);
+#if PLATFORM(WIN)
+    size_t privateAfterMB = WTF::memoryFootprint() / (1024 * 1024);
+    if (FILE* file = fopen("M:/logs/mp-errors.txt", "a")) {
+        static const auto releaseStart = WTF::MonotonicTime::now();
+        fprintf(file, "[%.3f] ws-release arrived pages=%u visible=%u background=%u privateMB=%zu afterMB=%zu freed=%zd\n",
+            (WTF::MonotonicTime::now() - releaseStart).seconds(), m_pageMap.size(), visiblePages, backgroundPages, privateBeforeMB, privateAfterMB,
+            static_cast<ptrdiff_t>(privateBeforeMB) - static_cast<ptrdiff_t>(privateAfterMB));
+        fclose(file);
+    }
+#endif
     WEBPROCESS_RELEASE_LOG(ProcessSuspension, "releaseMemory: END");
     completionHandler();
 }

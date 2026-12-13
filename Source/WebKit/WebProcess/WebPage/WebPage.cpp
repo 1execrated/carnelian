@@ -6048,6 +6048,13 @@ void WebPage::releaseMemory(Critical critical)
     m_foundTextRangeController->clearCachedRanges();
 }
 
+void WebPage::purgeBufferedMediaDataForMemoryCeiling()
+{
+    if (m_isClosed)
+        return;
+    protect(corePage())->purgeBufferedMediaDataForMemoryCeiling();
+}
+
 void WebPage::willDestroyDecodedDataForAllImages()
 {
 }

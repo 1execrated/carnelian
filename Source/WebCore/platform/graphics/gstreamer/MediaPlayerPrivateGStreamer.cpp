@@ -298,8 +298,9 @@ struct MediaPlayerPrivateGStreamer::WCVideoFrameBridge {
         HRESULT acquireResult = keyedMutex->AcquireSync(0, acquireTimeoutMs);
         if (acquireResult != S_OK) {
             auto waited = (WTF::MonotonicTime::now() - acquireStart).milliseconds();
-            if (waited > 5 || !(m_acquireBusyCount++ % 120))
-                stage2BridgeLog("acquire busy count=%u waited=%.1f ms calls=%u ok=%u hr=0x%08lx\n", m_acquireBusyCount, waited, m_callCount, m_pushCount, static_cast<unsigned long>(acquireResult));
+            ++m_acquireBusyCount;
+            if (waited > 5 || !(m_acquireBusyCount % 30))
+                stage2BridgeLog("acquire busy count=%u waited=%.1f ms calls=%u ok=%u hr=0x%08lx deviceRemoved=0x%08lx\n", m_acquireBusyCount, waited, m_callCount, m_pushCount, static_cast<unsigned long>(acquireResult), static_cast<unsigned long>(device ? device->GetDeviceRemovedReason() : 0));
             return false;
         }
         auto copyStart = WTF::MonotonicTime::now();
@@ -4763,9 +4764,11 @@ static void mpStage2Log(const char* format, ...)
 #if PLATFORM(WIN) && USE(GRAPHICS_LAYER_WC)
 static void stage2BridgeLog(const char* format, ...)
 {
+    static const auto start = WTF::MonotonicTime::now();
     va_list args;
     va_start(args, format);
     if (FILE* file = fopen("M:/logs/stage2-bridge.txt", "a")) {
+        fprintf(file, "t=%.3f ", (WTF::MonotonicTime::now() - start).seconds());
         vfprintf(file, format, args);
         fclose(file);
     }
@@ -4783,6 +4786,10 @@ void MediaPlayerPrivateGStreamer::pushFrameToWCPlatformLayer(GRefPtr<GstSample>&
         return;
     if (!m_wcFrameBridge && m_wcBridgeCalls++ == 0)
         stage2BridgeLog("bridge first call\n");
+    // a run that goes quiet has to say whether the sink stopped delivering or the handoff stopped
+    // accepting, the two look identical from the counters.
+    if (!(m_wcSinkFrameCount++ % 60))
+        stage2BridgeLog("sink frame %u bridge=%d\n", m_wcSinkFrameCount, m_wcFrameBridge ? 1 : 0);
     GstBuffer* buffer = gst_sample_get_buffer(sample.get());
     GstMemory* memory = buffer ? gst_buffer_peek_memory(buffer, 0) : nullptr;
     if (!memory || !gst_is_d3d11_memory(memory)) {

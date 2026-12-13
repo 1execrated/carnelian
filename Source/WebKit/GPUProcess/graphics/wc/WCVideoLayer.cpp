@@ -51,9 +51,13 @@ WTF_MAKE_TZONE_ALLOCATED_IMPL(WCVideoLayer);
 
 static void externalSourceLog(const char* format, ...)
 {
+    // every line carries the seconds since the first one: a run that holds sixty a second for twenty
+    // seconds and then collapses must say when it collapsed, counters alone cannot.
+    static const auto start = MonotonicTime::now();
     va_list args;
     va_start(args, format);
     if (FILE* file = fopen("M:/logs/wc-video-layer.txt", "a")) {
+        fprintf(file, "t=%.3f ", (MonotonicTime::now() - start).seconds());
         vfprintf(file, format, args);
         fclose(file);
     }
@@ -655,6 +659,11 @@ void WCVideoLayer::paintToTextureMapper(WebCore::TextureMapper& textureMapper, c
         auto copyStart = MonotonicTime::now();
         HRESULT acquireResult = S_OK;
         bool handoff = true;
+        double holdMs = 0;
+        double releaseMs = 0;
+        double uploadMs = 0;
+        double unlockMs = 0;
+        double bindMs = 0;
         if (impl.externalMutex) {
             acquireResult = impl.externalMutex->AcquireSync(1, 0);
             handoff = acquireResult == S_OK;
@@ -673,6 +682,7 @@ void WCVideoLayer::paintToTextureMapper(WebCore::TextureMapper& textureMapper, c
         }
         if (handoff) {
             auto a = MonotonicTime::now();
+            auto holdStart = a;
             releasePlanes();
             auto b = MonotonicTime::now();
             impl.context->CopySubresourceRegion(impl.twin, 0, 0, 0, 0, impl.externalTexture, 0, nullptr);
@@ -681,6 +691,7 @@ void WCVideoLayer::paintToTextureMapper(WebCore::TextureMapper& textureMapper, c
             if (impl.externalMutex)
                 impl.externalMutex->ReleaseSync(0);
             auto d = MonotonicTime::now();
+            holdMs = (d - holdStart).milliseconds();
             if (!bindPlanes()) {
                 m_failed = true;
                 externalSourceLog("LATCHED m_failed after bindPlanes paint=%u copies=%u binds=%u\n", impl.externalPaintCount, m_copyCount, m_bindCount);
@@ -688,6 +699,10 @@ void WCVideoLayer::paintToTextureMapper(WebCore::TextureMapper& textureMapper, c
                 return;
             }
             auto e = MonotonicTime::now();
+            releaseMs = (b - a).milliseconds();
+            uploadMs = (c - b).milliseconds();
+            unlockMs = (d - c).milliseconds();
+            bindMs = (e - d).milliseconds();
             if (impl.externalPaintCount <= 6)
                 externalSourceLog("paint %u release=%.2f copy=%.2f unlock=%.2f bind=%.2f\n", impl.externalPaintCount,
                     (b - a).milliseconds(), (c - b).milliseconds(), (d - c).milliseconds(), (e - d).milliseconds());
@@ -707,9 +722,9 @@ void WCVideoLayer::paintToTextureMapper(WebCore::TextureMapper& textureMapper, c
             externalSourceLog("external paint has no planes bound, skipping\n");
             return;
         }
-        if (impl.externalPaintCount <= 5 || !(impl.externalPaintCount % 120))
-            externalSourceLog("external paint %u handoff=%d misses=%u copycount=%u planes=%d seq=%u\n", impl.externalPaintCount,
-                handoff ? 1 : 0, impl.externalMissCount, m_copyCount, impl.planesBound ? 1 : 0, impl.externalSequence);
+        if (impl.externalPaintCount <= 5 || !(impl.externalPaintCount % 30))
+            externalSourceLog("paint %u handoff=%d misses=%u copycount=%u hold=%.2f ms release=%.2f upload=%.2f unlock=%.2f bind=%.2f planes=%d seq=%u\n", impl.externalPaintCount,
+                handoff ? 1 : 0, impl.externalMissCount, m_copyCount, holdMs, releaseMs, uploadMs, unlockMs, bindMs, impl.planesBound ? 1 : 0, impl.externalSequence);
         auto copyTime = impl.copyTimes.isEmpty() ? 0.0 : impl.copyTimes.last();
         if (impl.copyTimes.size() >= 120) {
             auto copyTimes = impl.copyTimes;

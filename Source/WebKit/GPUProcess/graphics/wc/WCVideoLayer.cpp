@@ -741,6 +741,19 @@ void WCVideoLayer::paintToTextureMapper(WebCore::TextureMapper& textureMapper, c
         }
         if (!handoff) {
             impl.externalMissCount++;
+            // a keyed mutex can be left held by this device when a release lands after the queue it was
+            // ordered behind. taking key 1 and releasing key 0 hands it back without involving the writer,
+            // and it costs at most one frame. if the writer holds it instead, the acquire fails and we learn
+            // that too, which is the difference between a lost release and a lost wakeup.
+            if (impl.externalMutex && !(impl.externalMissCount % 30)) {
+                HRESULT drainResult = impl.externalMutex->AcquireSync(1, 0);
+                if (drainResult == S_OK) {
+                    impl.externalMutex->ReleaseSync(0);
+                    externalSourceLog("drained the mutex after %u misses\n", impl.externalMissCount);
+                } else if (!(impl.externalMissCount % 300)) {
+                    externalSourceLog("drain refused hr=0x%08lx after %u misses\n", static_cast<unsigned long>(drainResult), impl.externalMissCount);
+                }
+            }
             // a shared handle names a texture, it is not an identity: the runtime hands the same value to a
             // texture created after the one this process opened was released. the stale resource then sits at
             // key 0 while the writer sits at key 1, both time out forever, and the picture freezes with a

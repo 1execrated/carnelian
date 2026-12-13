@@ -115,6 +115,10 @@ struct WCVideoLayer::Impl {
     bool externalPaintWaitLogged { false };
     unsigned externalPaintCount { 0 };
     unsigned externalMissCount { 0 };
+    unsigned externalReopenCount { 0 };
+    bool haveFirstMiss { false };
+    MonotonicTime firstMissTime;
+    MonotonicTime lastReopenTime;
     uint32_t lastPaintedSequence { 0 };
     ID3D11Texture2D* externalTexture { nullptr };
     IDXGIKeyedMutex* externalMutex { nullptr };
@@ -650,9 +654,18 @@ void WCVideoLayer::paintToTextureMapper(WebCore::TextureMapper& textureMapper, c
             releasePlanes();
             releaseExternalTexture();
         }
-        if (!impl.externalTexture && !impl.externalOwned && !openExternalTexture()) {
-            m_failed = true;
-            return;
+        if (!impl.externalTexture && !impl.externalOwned) {
+            if (!openExternalTexture()) {
+                // once the layer has painted, a failed open is retried on the next paint instead of latching
+                // the whole layer dead: a handle that went stale between the reopen request and the open is
+                // exactly the case the repair exists for.
+                if (!m_copyCount) {
+                    m_failed = true;
+                    return;
+                }
+                externalSourceLog("openExternalTexture failed after a repair, retrying on the next paint\n");
+                return;
+            }
         }
 
         impl.externalPaintCount++;
@@ -672,6 +685,38 @@ void WCVideoLayer::paintToTextureMapper(WebCore::TextureMapper& textureMapper, c
         }
         if (!handoff) {
             impl.externalMissCount++;
+            // a shared handle names a texture, it is not an identity: the runtime hands the same value to a
+            // texture created after the one this process opened was released. the stale resource then sits at
+            // key 0 while the writer sits at key 1, both time out forever, and the picture freezes with a
+            // healthy device. one open by handle is the repair, so do it when misses persist while a frame is
+            // waiting rather than waiting for an outside repaint that will never come.
+            if (!impl.haveFirstMiss) {
+                impl.haveFirstMiss = true;
+                impl.firstMissTime = MonotonicTime::now();
+            }
+            // do not wait for a new sequence: the writer is stuck on its own acquire, so the sequence stops
+            // moving at the moment the resource goes stale. one repair every two seconds while the layer has
+            // already shown a frame, which is also what keeps a paused page from opening a texture repeatedly.
+            static constexpr auto reopenCooldown = 2_s;
+            // WEBKIT_LAYER_REOPEN_MS forces the repair on a healthy stream so the reopen itself can be
+            // watched: playback has to survive it, otherwise the repair is worse than the wedge.
+            // off by default: it has not been shown to fire in the observed wedges, so the default path stays
+            // the one that was measured. setting it arms the repair for the next bisect.
+            static const auto reopenThreshold = [] {
+                auto* value = getenv("WEBKIT_LAYER_REOPEN_MS");
+                return value ? Seconds::fromMilliseconds(atoi(value)) : 0_s;
+            }();
+            if (reopenThreshold > 0_s && MonotonicTime::now() - impl.firstMissTime > reopenThreshold && m_copyCount
+                && (impl.lastReopenTime.isNaN() || MonotonicTime::now() - impl.lastReopenTime > reopenCooldown)) {
+                impl.haveFirstMiss = false;
+                impl.lastReopenTime = MonotonicTime::now();
+                impl.externalReopenCount++;
+                externalSourceLog("reopening external texture after misses=%u reopen=%u seq=%u painted=%u handle=%llu\n",
+                    impl.externalMissCount, impl.externalReopenCount, impl.externalSequence, impl.lastPaintedSequence,
+                    static_cast<unsigned long long>(impl.pendingHandle));
+                releasePlanes();
+                releaseExternalTexture();
+            }
             // the web process cannot tell the compositor that a frame is waiting, it only asks for a
             // display on a successful push, so one miss used to stall the stream until something else
             // repainted the page. keep pulling while there is a frame we have not shown yet.
@@ -681,6 +726,7 @@ void WCVideoLayer::paintToTextureMapper(WebCore::TextureMapper& textureMapper, c
             }
         }
         if (handoff) {
+            impl.haveFirstMiss = false;
             auto a = MonotonicTime::now();
             auto holdStart = a;
             releasePlanes();

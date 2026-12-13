@@ -209,6 +209,9 @@ struct MediaPlayerPrivateGStreamer::WCVideoFrameBridge {
         if (device == sourceDevice && width == sourceDesc.Width && height == sourceDesc.Height)
             return sourceDevice->Release(), true;
 
+        // a texture that is recreated can be handed the same shared handle value by the runtime, and the
+        // compositor compares handles, so the recreation has to say so out loud.
+        auto previousHandle = reinterpret_cast<uintptr_t>(sharedHandle);
         reset();
         device = sourceDevice;
         device->GetImmediateContext(&context);
@@ -241,6 +244,8 @@ struct MediaPlayerPrivateGStreamer::WCVideoFrameBridge {
                 reset();
                 return false;
             }
+            stage2BridgeLog("bridge opened gpu owned texture handle=%llu (previous %llu)\n",
+                static_cast<unsigned long long>(remoteHandle), static_cast<unsigned long long>(previousHandle));
             sharedTexture = openedTexture;
             keyedMutex = openedMutex;
             sharedHandle = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(remoteHandle));
@@ -281,6 +286,9 @@ struct MediaPlayerPrivateGStreamer::WCVideoFrameBridge {
             reset();
             return false;
         }
+        stage2BridgeLog("bridge texture new %ux%u handle=%llu (previous %llu)\n", width, height,
+            static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(sharedHandle)),
+            static_cast<unsigned long long>(previousHandle));
         width = sourceDesc.Width;
         height = sourceDesc.Height;
         format = sourceDesc.Format;
@@ -2499,7 +2507,8 @@ void MediaPlayerPrivateGStreamer::handleMessage(GstMessage* message)
     seekLog("bus %s from %s\n", GST_MESSAGE_TYPE_NAME(message), GST_MESSAGE_SRC_NAME(message));
     switch (GST_MESSAGE_TYPE(message)) {
     case GST_MESSAGE_ERROR: {
-        gst_message_parse_error(message, &err.outPtr(), nullptr);
+        gchar* errorDebug = nullptr;
+        gst_message_parse_error(message, &err.outPtr(), &errorDebug);
 
         if (m_shouldResetPipeline || m_didErrorOccur) {
             GST_WARNING_OBJECT(pipeline(), "Ignoring error: %s (url=%s) (code=%d)", err->message, m_url.string().utf8(), err->code);
@@ -2518,8 +2527,16 @@ void MediaPlayerPrivateGStreamer::handleMessage(GstMessage* message)
         }
 
         GST_ERROR_OBJECT(pipeline(), "%s (url=%s) (code=%d)", err->message, m_url.string().utf8(), err->code);
-        mpStage2Log("bus ERROR %s (domain=%u code=%d) from %s\n", err->message, err->domain, err->code, GST_OBJECT_NAME(GST_MESSAGE_SRC(message)));
+        // an owner, a domain and a code say nothing about which pad refused a buffer or why, and the
+        // mediasource's push failures are exactly the case where the detail is the answer. the page state
+        // goes on the same line so a log can be read against what the element was showing.
+        mpStage2Log("bus ERROR %s (domain=%s code=%d) from %s | debug: %s | ready=%d net=%d pos=%.2f\n",
+            err->message, g_quark_to_string(err->domain), err->code, GST_OBJECT_NAME(GST_MESSAGE_SRC(message)),
+            errorDebug ? errorDebug : "none", static_cast<int>(m_readyState), static_cast<int>(m_networkState),
+            m_cachedPosition.toDouble());
 
+        g_free(errorDebug);
+        errorDebug = nullptr;
         m_errorMessage = String(byteCast<char8_t>(unsafeSpan(err->message)));
 #if ENABLE(MEDIA_TELEMETRY)
         MediaTelemetryReport::singleton().reportPlaybackState(MediaTelemetryReport::AVPipelineState::PlaybackError, m_errorMessage);
@@ -4524,6 +4541,31 @@ void MediaPlayerPrivateGStreamer::seekLog(const char* format, ...)
 void MediaPlayerPrivateGStreamer::triggerRepaint(GRefPtr<GstSample>&& sample)
 {
     ASSERT(!isMainThread());
+
+#if PLATFORM(WIN) && USE(GRAPHICS_LAYER_WC)
+    // how late the video branch is against the pipeline clock is the number that decides whether the
+    // sink drops a frame before render is ever called. without it a frozen picture and a slow decode
+    // look the same from the page counters.
+    auto* latenessBuffer = gst_sample_get_buffer(sample.get());
+    if (latenessBuffer && !(m_wcLatenessCount++ % 60)) {
+        auto* pipelineElement = pipeline();
+        GstClock* clock = pipelineElement ? gst_element_get_clock(pipelineElement) : nullptr;
+        if (clock) {
+            auto now = gst_clock_get_time(clock);
+            auto base = gst_element_get_base_time(pipelineElement);
+            auto* segment = gst_sample_get_segment(sample.get());
+            auto running = gst_segment_to_running_time(segment, GST_FORMAT_TIME, GST_BUFFER_PTS(latenessBuffer));
+            auto* lowLateness = getenv("WEBKIT_STAGE3_LOW_LATENESS");
+            stage2BridgeLog("sink lateness n=%u now-base=%.1f running=%.1f late=%.1f ms maxlateness=%d\n",
+                m_wcLatenessCount,
+                static_cast<double>(now > base ? now - base : 0) / 1e6,
+                static_cast<double>(running) / 1e6,
+                (static_cast<double>(now > base ? now - base : 0) - static_cast<double>(running)) / 1e6,
+                lowLateness ? 17 : 100);
+            gst_object_unref(clock);
+        }
+    }
+#endif
 
 #if PLATFORM(WIN) && USE(GRAPHICS_LAYER_WC)
     GRefPtr<GstSample> stage2Sample;

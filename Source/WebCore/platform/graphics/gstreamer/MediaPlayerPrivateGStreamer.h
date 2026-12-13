@@ -478,6 +478,7 @@ protected:
     unsigned m_wcBridgePushCount { 0 };
     unsigned m_wcBridgeCalls { 0 };
     unsigned m_wcSinkFrameCount { 0 };
+    unsigned m_wcLatenessCount { 0 };
     bool m_wcGpuTextureRequested { false };
 #endif
 

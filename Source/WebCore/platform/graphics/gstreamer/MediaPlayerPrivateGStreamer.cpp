@@ -267,8 +267,7 @@ struct MediaPlayerPrivateGStreamer::WCVideoFrameBridge {
         desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
         for (auto& slot : slots) {
             if (FAILED(device->CreateTexture2D(&desc, nullptr, &slot.texture)) || !slot.texture) {
-                stage2BridgeLog("bridge texture create failed hr=0x%08lx deviceRemoved=0x%08lx
-", static_cast<unsigned long>(device->GetDeviceRemovedReason()), static_cast<unsigned long>(device->GetDeviceRemovedReason()));
+                stage2BridgeLog("bridge texture create failed hr=0x%08lx deviceRemoved=0x%08lx\n", static_cast<unsigned long>(device->GetDeviceRemovedReason()), static_cast<unsigned long>(device->GetDeviceRemovedReason()));
                 reset();
                 return false;
             }
@@ -280,8 +279,7 @@ struct MediaPlayerPrivateGStreamer::WCVideoFrameBridge {
             HRESULT hr = dxgiResource->GetSharedHandle(&slot.handle);
             dxgiResource->Release();
             if (FAILED(hr) || !slot.handle) {
-                stage2BridgeLog("bridge GetSharedHandle failed hr=0x%08lx deviceRemoved=0x%08lx
-", static_cast<unsigned long>(hr), static_cast<unsigned long>(device->GetDeviceRemovedReason()));
+                stage2BridgeLog("bridge GetSharedHandle failed hr=0x%08lx deviceRemoved=0x%08lx\n", static_cast<unsigned long>(hr), static_cast<unsigned long>(device->GetDeviceRemovedReason()));
                 reset();
                 return false;
             }
@@ -308,8 +306,7 @@ struct MediaPlayerPrivateGStreamer::WCVideoFrameBridge {
             HRESULT acquireResult = keyedMutex->AcquireSync(0, 0);
             if (acquireResult != S_OK) {
                 if (!(m_acquireBusyCount++ % 120))
-                    stage2BridgeLog("acquire busy count=%u calls=%u ok=%u hr=0x%08lx
-", m_acquireBusyCount, m_callCount, m_pushCount, static_cast<unsigned long>(acquireResult));
+                    stage2BridgeLog("acquire busy count=%u calls=%u ok=%u hr=0x%08lx\n", m_acquireBusyCount, m_callCount, m_pushCount, static_cast<unsigned long>(acquireResult));
                 return false;
             }
             context->CopySubresourceRegion(sharedTexture, 0, 0, 0, 0, source, subresource, nullptr);
@@ -329,8 +326,7 @@ struct MediaPlayerPrivateGStreamer::WCVideoFrameBridge {
             HRESULT acquireResult = slot.mutex->AcquireSync(0, 0);
             if (acquireResult != S_OK) {
                 if (!(m_acquireBusyCount++ % 120))
-                    stage2BridgeLog("acquire busy count=%u calls=%u ok=%u hr=0x%08lx
-", m_acquireBusyCount, m_callCount, m_pushCount, static_cast<unsigned long>(acquireResult));
+                    stage2BridgeLog("acquire busy count=%u calls=%u ok=%u hr=0x%08lx\n", m_acquireBusyCount, m_callCount, m_pushCount, static_cast<unsigned long>(acquireResult));
                 continue;
             }
             context->CopySubresourceRegion(slot.texture, 0, 0, 0, 0, source, subresource, nullptr);
@@ -341,8 +337,7 @@ struct MediaPlayerPrivateGStreamer::WCVideoFrameBridge {
             auto total = (WTF::MonotonicTime::now() - start).milliseconds();
             m_pushCount++;
             if (!(m_pushCount % 60))
-                stage2BridgeLog("bridge calls=%u ok=%u acquireFail=%u total=%.1f slot=%d handle=%llu
-", m_callCount, m_pushCount, m_acquireBusyCount, total, m_slotCursor, static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(slot.handle)));
+                stage2BridgeLog("bridge calls=%u ok=%u acquireFail=%u total=%.1f slot=%d handle=%llu\n", m_callCount, m_pushCount, m_acquireBusyCount, total, m_slotCursor, static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(slot.handle)));
             return true;
         }
         return false;

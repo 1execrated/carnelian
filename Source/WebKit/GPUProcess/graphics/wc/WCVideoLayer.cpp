@@ -111,6 +111,7 @@ struct WCVideoLayer::Impl {
     bool externalPaintWaitLogged { false };
     unsigned externalPaintCount { 0 };
     unsigned externalMissCount { 0 };
+    uint32_t lastPaintedSequence { 0 };
     ID3D11Texture2D* externalTexture { nullptr };
     IDXGIKeyedMutex* externalMutex { nullptr };
 
@@ -623,8 +624,16 @@ void WCVideoLayer::paintToTextureMapper(WebCore::TextureMapper& textureMapper, c
         impl.externalPaintCount++;
         auto copyStart = MonotonicTime::now();
         bool handoff = !impl.externalMutex || impl.externalMutex->AcquireSync(1, 0) == S_OK;
-        if (!handoff)
+        if (!handoff) {
             impl.externalMissCount++;
+            // the web process cannot tell the compositor that a frame is waiting, it only asks for a
+            // display on a successful push, so one miss used to stall the stream until something else
+            // repainted the page. keep pulling while there is a frame we have not shown yet.
+            if (impl.externalSequence != impl.lastPaintedSequence) {
+                if (auto* layerClient = client())
+                    layerClient->setPlatformLayerNeedsDisplay();
+            }
+        }
         if (handoff) {
             auto a = MonotonicTime::now();
             releasePlanes();
@@ -646,6 +655,7 @@ void WCVideoLayer::paintToTextureMapper(WebCore::TextureMapper& textureMapper, c
                 externalSourceLog("paint %u release=%.2f copy=%.2f unlock=%.2f bind=%.2f\n", impl.externalPaintCount,
                     (b - a).milliseconds(), (c - b).milliseconds(), (d - c).milliseconds(), (e - d).milliseconds());
             impl.copyTimes.append((MonotonicTime::now() - copyStart).milliseconds());
+            impl.lastPaintedSequence = impl.externalSequence;
             m_copyCount++;
             m_bindCount++;
         } else if (!impl.planesBound) {

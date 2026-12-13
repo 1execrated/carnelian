@@ -35,8 +35,12 @@
 #include <glib.h>
 #include <gst/gst.h>
 #include <gst/video/gstvideometa.h>
+#include <atomic>
+#include <mutex>
 #include <wtf/Condition.h>
 #include <wtf/RunLoop.h>
+#include <wtf/Scope.h>
+#include <wtf/Threading.h>
 #include <wtf/glib/WTFGType.h>
 
 using namespace WebCore;
@@ -82,61 +86,75 @@ static std::array<unsigned, LAST_SIGNAL> webkitVideoSinkSignals;
 static void webkitVideoSinkRepaintRequested(WebKitVideoSink*, GstSample*);
 static GRefPtr<GstSample> webkitVideoSinkRequestRender(WebKitVideoSink*, GstBuffer*);
 
+// the bridge push has stage numbers of its own (21 to 27) and a wedged run read stage 0, which says the
+// streaming thread was somewhere *before* that, in this file or in the frame map this file asks for. those
+// two are indistinguishable from outside and the state change that hangs waits on exactly this thread, so
+// each step gets a number and a thread of its own writes the current one once a second.
+//
+// 10 render entered, 11 requestRender, 12 sample made, 13 in the player's repaint handler, 14 handler returned.
+static std::atomic<int> s_sinkStage { 0 };
+
+static void startSinkWatchdog()
+{
+    static std::once_flag once;
+    std::call_once(once, [] {
+        if (!getenv("WEBKIT_LOOP_WATCHDOG"))
+            return;
+        Thread::create("SinkWatchdog"_s, [] {
+            for (;;) {
+                sleep(1_s);
+                if (FILE* file = fopen("M:/logs/loop-watchdog.txt", "a")) {
+                    fprintf(file, "sink=%d state=%d\n", s_sinkStage.load(), 0);
+                    fclose(file);
+                }
+            }
+        });
+    });
+}
+
 class VideoRenderRequestScheduler {
 public:
-    void start()
-    {
-        Locker locker { m_sampleLock };
-        m_unlocked = false;
-    }
-
-    void stop()
-    {
-        Locker locker { m_sampleLock };
-        m_sample = nullptr;
-        m_unlocked = true;
-    }
-
-    void drain()
-    {
-        Locker locker { m_sampleLock };
-        m_sample = nullptr;
-    }
+    // no lock at all, and that is the point: unlock() is called by the thread asking for a state change, and
+    // render() runs on the streaming thread with the stream lock held. a lock here made the state change wait
+    // for whatever render was inside, which is a d3d11 frame map on a device the decoder is rebuilding during
+    // a rendition switch. measured on youtube 2160p: state change to PAUSED stuck at ASYNC for the rest of
+    // the session, the thread that had to finish it blocked outside every stage we instrumented.
+    //
+    // the unlocked flag is the whole handshake, so it is atomic and stop() never waits. the sample never
+    // needed to be a member: it is produced and consumed inside one call, and the member existed only to be
+    // carried out of a lock scope that is now gone.
+    void start() { m_unlocked.store(false, std::memory_order_release); }
+    void stop() { m_unlocked.store(true, std::memory_order_release); }
+    void drain() { }
 
     bool requestRender(WebKitVideoSink* sink, GstBuffer* buffer)
     {
-        GRefPtr<GstSample> sample;
-        {
-            Locker locker { m_sampleLock };
-            if (m_unlocked)
-                return true;
+        s_sinkStage = 11;
+        if (m_unlocked.load(std::memory_order_acquire))
+            return true;
 
-            m_sample = webkitVideoSinkRequestRender(sink, buffer);
-            if (!m_sample)
-                return false;
+        GRefPtr<GstSample> sample = webkitVideoSinkRequestRender(sink, buffer);
+        if (!sample)
+            return false;
+        s_sinkStage = 12;
 
-            sample = std::exchange(m_sample, nullptr);
-        }
-
-        if (GST_IS_SAMPLE(sample.get())) [[likely]]
+        if (GST_IS_SAMPLE(sample.get())) [[likely]] {
+            // this walks into the player, which copies the frame into the shared slot. a state change that
+            // hangs needs this call to return, so whether it is inside or outside that call is the answer.
+            s_sinkStage = 13;
             webkitVideoSinkRepaintRequested(sink, sample.get());
+            s_sinkStage = 14;
+        }
 
         return true;
     }
 
 private:
-    Lock m_sampleLock;
-    GRefPtr<GstSample> m_sample WTF_GUARDED_BY_LOCK(m_sampleLock);
-
-    // If this is true all processing should finish ASAP
-    // This is necessary because there could be a race between
-    // unlock() and render(), where unlock() wins, signals the
-    // Condition, then render() tries to render a frame although
-    // everything else isn't running anymore. This will lead
-    // to deadlocks because render() holds the stream lock.
-    //
-    // Protected by the sample mutex
-    bool m_unlocked { false };
+    // If this is true all processing should finish ASAP.
+    // This is necessary because there could be a race between unlock() and render(), where unlock() wins,
+    // then render() tries to render a frame although everything else isn't running anymore. render() holds
+    // the stream lock, so anything the state change needs from it must not wait for render to return.
+    std::atomic<bool> m_unlocked { false };
 };
 
 struct _WebKitVideoSinkPrivate {
@@ -179,6 +197,9 @@ static GRefPtr<GstSample> webkitVideoSinkRequestRender(WebKitVideoSink* sink, Gs
 
 static GstFlowReturn webkitVideoSinkRender(GstBaseSink* baseSink, GstBuffer* buffer)
 {
+    startSinkWatchdog();
+    s_sinkStage = 10;
+    auto clearStage = makeScopeExit([] { s_sinkStage = 0; });
     WebKitVideoSink* sink = WEBKIT_VIDEO_SINK(baseSink);
     if (sink->priv->scheduler.requestRender(sink, buffer))
         return GST_FLOW_OK;
@@ -280,10 +301,13 @@ static gboolean webkitVideoSinkEvent(GstBaseSink* baseSink, GstEvent* event)
 {
     switch (GST_EVENT_TYPE(event)) {
     case GST_EVENT_FLUSH_START: {
+        // a flush has nothing to release here: the sample this sink renders never outlives the call that
+        // made it, so a frame in flight is already being drawn by the thread that is flushing. the call
+        // stays so the intent is visible where the decision was made.
         WebKitVideoSink* sink = WEBKIT_VIDEO_SINK(baseSink);
         sink->priv->scheduler.drain();
 
-        GST_DEBUG_OBJECT(sink, "Flush-start, releasing m_sample");
+        GST_DEBUG_OBJECT(sink, "Flush-start, nothing buffered");
     }
         [[fallthrough]];
     default:

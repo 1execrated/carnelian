@@ -33,8 +33,19 @@ namespace WebCore {
 
 String standardUserAgent(const String& applicationName, const String& applicationVersion)
 {
+    // the ua used to end at "(KHTML, like Gecko)" with no Version and no Safari token, which is not a ua any
+    // browser ships and which youtube answers with a sign in wall instead of a player: measured 2026.12.13, the
+    // watch page loads, the player iframes accounts.google.com/ServiceLogin and the video never starts. the
+    // tokens are added the way safari spells them, and an env override stays available for a/b testing what a
+    // site does with a different one.
+    static const String overrideUA = [] {
+        auto* value = getenv("WEBKIT_USER_AGENT");
+        return value ? String::fromUTF8(value) : emptyString();
+    }();
+    if (!overrideUA.isEmpty())
+        return overrideUA;
     auto version = applicationName.isEmpty() ? emptyString() : applicationVersion;
-    return makeString("Mozilla/5.0 ("_s, windowsVersionForUAString(), ") AppleWebKit/605.1.15 (KHTML, like Gecko)"_s,
+    return makeString("Mozilla/5.0 ("_s, windowsVersionForUAString(), ") AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15"_s,
         applicationName.isEmpty() ? ""_s : " "_s, applicationName, version.isEmpty() ? ""_s : "/"_s, version);
 }
 

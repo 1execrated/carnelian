@@ -275,9 +275,13 @@ struct MediaPlayerPrivateGStreamer::WCVideoFrameBridge {
         desc.BindFlags = 0;
         desc.Usage = D3D11_USAGE_DEFAULT;
         desc.CPUAccessFlags = 0;
-        // shared and shared keyed mutex are mutually exclusive, only the keyed mutex variant is valid
-        // and it is also the one that gives a GetSharedHandle usable by another process.
-        desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
+        // shared and shared keyed mutex are mutually exclusive, and they are not interchangeable: a
+        // SHARED_KEYEDMUTEX texture only shows its content to a reader that holds the key, so the ring, which
+        // deliberately takes no lock, copied one and painted flat green for three weeks while every counter read
+        // healthy. the ring needs the plain SHARED flag, which the spike in M:\plan\spike\shareprobe.cpp shows
+        // carries the pixel both ways across two processes; the keyed mutex path keeps the keyed mutex flag.
+        static const bool keyedMutexMode = getenv("WEBKIT_BRIDGE_KEYED_MUTEX");
+        desc.MiscFlags = keyedMutexMode ? D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX : D3D11_RESOURCE_MISC_SHARED;
         if (FAILED(device->CreateTexture2D(&desc, nullptr, &slot.texture)) || !slot.texture) {
             stage2BridgeLog("bridge texture create failed hr=0x%08lx deviceRemoved=0x%08lx\n",
                 static_cast<unsigned long>(device->GetDeviceRemovedReason()), static_cast<unsigned long>(device->GetDeviceRemovedReason()));
@@ -293,8 +297,13 @@ struct MediaPlayerPrivateGStreamer::WCVideoFrameBridge {
                 static_cast<unsigned long>(hr), static_cast<unsigned long>(device->GetDeviceRemovedReason()));
             return false;
         }
-        if (FAILED(slot.texture->QueryInterface(__uuidof(IDXGIKeyedMutex), reinterpret_cast<void**>(&slot.mutex))) || !slot.mutex)
+        // a plain shared texture has no keyed mutex, and asking for one is expected to fail on that path
+        if (FAILED(slot.texture->QueryInterface(__uuidof(IDXGIKeyedMutex), reinterpret_cast<void**>(&slot.mutex))))
+            slot.mutex = nullptr;
+        if (keyedMutexMode && !slot.mutex) {
+            stage2BridgeLog("bridge keyed mutex path has no mutex on the slot\n");
             return false;
+        }
         return true;
     }
 
@@ -406,7 +415,9 @@ struct MediaPlayerPrivateGStreamer::WCVideoFrameBridge {
 
     bool push(ID3D11Texture2D* source, uint32_t subresource)
     {
-        if (!context || !sharedTexture || !keyedMutex)
+        // the keyed mutex is optional: the ring path shares plain textures, which have no mutex at all and whose
+        // content a reader can see without one.
+        if (!context || !sharedTexture)
             return false;
         auto start = WTF::MonotonicTime::now();
         // this runs on the gstreamer streaming thread, not the web process main thread (triggerRepaint

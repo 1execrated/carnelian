@@ -164,6 +164,13 @@ struct MediaPlayerPrivateGStreamer::WCVideoFrameBridge {
 
     void reset()
     {
+        for (auto** query : { &m_copyStartQuery, &m_copyStopQuery, &m_copyDisjointQuery }) {
+            if (*query) {
+                (*query)->Release();
+                *query = nullptr;
+            }
+        }
+        m_lastGpuCopyMs = -1;
         if (keyedMutex) {
             keyedMutex->Release();
             keyedMutex = nullptr;
@@ -303,9 +310,39 @@ struct MediaPlayerPrivateGStreamer::WCVideoFrameBridge {
                 stage2BridgeLog("acquire busy count=%u waited=%.1f ms calls=%u ok=%u hr=0x%08lx deviceRemoved=0x%08lx\n", m_acquireBusyCount, waited, m_callCount, m_pushCount, static_cast<unsigned long>(acquireResult), static_cast<unsigned long>(device ? device->GetDeviceRemovedReason() : 0));
             return false;
         }
+        // the cpu call returns as soon as the copy is queued, and the keyed mutex only changes hands when
+        // the gpu finishes it, so the submit time says nothing about the hold the reader waits on. two
+        // timestamps and a disjoint query measure the copy itself, read a frame later so the read never
+        // stalls the streaming thread.
+        bool timed = false;
+        if (!m_copyStartQuery) {
+            D3D11_QUERY_DESC queryDesc { };
+            queryDesc.Query = D3D11_QUERY_TIMESTAMP;
+            D3D11_QUERY_DESC disjointDesc { };
+            disjointDesc.Query = D3D11_QUERY_TIMESTAMP_DISJOINT;
+            if (SUCCEEDED(device->CreateQuery(&queryDesc, &m_copyStartQuery))
+                && SUCCEEDED(device->CreateQuery(&queryDesc, &m_copyStopQuery))
+                && SUCCEEDED(device->CreateQuery(&disjointDesc, &m_copyDisjointQuery)))
+                timed = true;
+        } else
+            timed = true;
+        if (timed) {
+            UINT64 start = 0, stop = 0;
+            D3D11_QUERY_DATA_TIMESTAMP_DISJOINT disjoint { };
+            if (SUCCEEDED(context->GetData(m_copyDisjointQuery, &disjoint, sizeof(disjoint), 0)) && disjoint.Disjoint == FALSE
+                && SUCCEEDED(context->GetData(m_copyStartQuery, &start, sizeof(start), 0))
+                && SUCCEEDED(context->GetData(m_copyStopQuery, &stop, sizeof(stop), 0)) && stop > start && disjoint.Frequency)
+                m_lastGpuCopyMs = 1000.0 * static_cast<double>(stop - start) / static_cast<double>(disjoint.Frequency);
+            context->Begin(m_copyDisjointQuery);
+            context->End(m_copyStartQuery);
+        }
         auto copyStart = WTF::MonotonicTime::now();
         context->CopySubresourceRegion(sharedTexture, 0, 0, 0, 0, source, subresource, nullptr);
         auto copyDone = WTF::MonotonicTime::now();
+        if (timed) {
+            context->End(m_copyStopQuery);
+            context->End(m_copyDisjointQuery);
+        }
         // no per frame flush, release sync on the keyed mutex is what orders the gpu work for the reader
         auto flushDone = WTF::MonotonicTime::now();
         keyedMutex->ReleaseSync(1);
@@ -313,7 +350,7 @@ struct MediaPlayerPrivateGStreamer::WCVideoFrameBridge {
         auto total = (WTF::MonotonicTime::now() - start).milliseconds();
         m_pushCount++;
         if (!(m_pushCount % 60))
-            stage2BridgeLog("bridge calls=%u ok=%u acquireFail=%u total=%.1f copy=%.1f\n", m_callCount, m_pushCount, m_acquireBusyCount, total, (copyDone - copyStart).milliseconds());
+            stage2BridgeLog("bridge calls=%u ok=%u acquireFail=%u total=%.1f copy=%.1f gpuCopy=%.2f\n", m_callCount, m_pushCount, m_acquireBusyCount, total, (copyDone - copyStart).milliseconds(), m_lastGpuCopyMs);
         return true;
     }
 
@@ -323,6 +360,10 @@ struct MediaPlayerPrivateGStreamer::WCVideoFrameBridge {
     IDXGIKeyedMutex* keyedMutex { nullptr };
     HANDLE sharedHandle { nullptr };
     unsigned m_acquireBusyCount { 0 };
+    ID3D11Query* m_copyStartQuery { nullptr };
+    ID3D11Query* m_copyStopQuery { nullptr };
+    ID3D11Query* m_copyDisjointQuery { nullptr };
+    double m_lastGpuCopyMs { -1 };
     unsigned m_pushCount { 0 };
     unsigned m_callCount { 0 };
     uint32_t width { 0 };

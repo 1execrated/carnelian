@@ -269,6 +269,12 @@ static double s_updateMaxMs = 0;
 static double s_updateTotalMs = 0;
 
 static unsigned s_repaintRequests = 0;
+// how long a dispatch waits before it runs: the difference between the rate repaints are asked for and the
+// rate they happen is either this or the work itself, and the work is measured at under a millisecond.
+static unsigned s_dispatchCount = 0;
+static double s_dispatchTotalMs = 0;
+static double s_dispatchMaxMs = 0;
+static MonotonicTime s_dispatchStarted;
 static unsigned s_repaintDropped = 0;
 static unsigned s_repaintsRan = 0;
 
@@ -292,7 +298,15 @@ void WCScene::scheduleRepaint()
     }
     // the scene and its gl context live on the streaming work queue, not the main thread, a repaint
     // from any other thread fails eglMakeCurrent with EGL_BAD_ACCESS.
+    s_dispatchStarted = MonotonicTime::now();
     remoteGraphicsStreamWorkQueue().dispatch([this] {
+        if (s_dispatchStarted) {
+            auto waited = (MonotonicTime::now() - s_dispatchStarted).milliseconds();
+            ++s_dispatchCount;
+            s_dispatchTotalMs += waited;
+            s_dispatchMaxMs = std::max(s_dispatchMaxMs, waited);
+            s_dispatchStarted = MonotonicTime();
+        }
         m_repaintWanted = false;
         repaintLastFrame();
         m_repaintScheduled.store(false);
@@ -407,11 +421,12 @@ void WCScene::repaintLastFrame()
             primaryDisplayInfo(panelSize, panelHz);
             static const char* panelLabel = getenv("WEBKIT_PRESENT_PANEL");
             if (FILE* file = fopen("M:/logs/scene-repaints.txt", "a")) {
-                fprintf(file, "present n=%u rate=%.1f/s interval=%d panel=%s(box) %dx%d @%.0f hz | req=%u dropped=%u ran=%u | updates=%u %.1f/%.1f/%.1f ms total/max/last | total p50=%.2f p90=%.2f | paint p50=%.2f | swap p50=%.2f p90=%.2f max=%.2f\n",
+                fprintf(file, "present n=%u rate=%.1f/s interval=%d panel=%s(box) %dx%d @%.0f hz | req=%u dropped=%u ran=%u | updates=%u %.1f/%.1f/%.1f ms total/max/last | dispatch=%u %.1f/%.1f ms avg/max | total p50=%.2f p90=%.2f | paint p50=%.2f | swap p50=%.2f p90=%.2f max=%.2f\n",
                     static_cast<unsigned>(s_repaintCount), presentsPerSecond, m_context->swapInterval(),
                     panelLabel ? panelLabel : "primary", panelSize.width(), panelSize.height(), panelHz,
                     s_repaintRequests, s_repaintDropped, s_repaintsRan,
                     s_updateCount, s_updateTotalMs, s_updateMaxMs, s_updateLastMs,
+                    s_dispatchCount, s_dispatchCount ? s_dispatchTotalMs / s_dispatchCount : 0.0, s_dispatchMaxMs,
                     at(samples, 0.50), at(samples, 0.90),
                     at(paints, 0.50), at(swaps, 0.50), at(swaps, 0.90), swaps.last());
                 fclose(file);

@@ -206,10 +206,16 @@ struct MediaPlayerPrivateGStreamer::WCVideoFrameBridge {
     // writer wait for the compositor on every frame, and a keyed mutex answers that wait only with a timeout:
     // measured on youtube 2160p60, 97 percent of pushes were refused and the picture stopped, while the same
     // page with the mutex taken out accepted every push at sixty a second.
+    // three, because a ring the writer never waits on needs one slot being written, one the compositor is
+    // copying, and one spare for the handoff in between. memory is 12.4 mb a slot at 4k nv12.
+    static constexpr size_t kSlotCount = 3;
+
     struct Slot {
         ID3D11Texture2D* texture { nullptr };
         IDXGIKeyedMutex* mutex { nullptr };
         HANDLE handle { nullptr };
+        // the sequence this slot was handed over with, so the ring can tell an old slot from a fresh one.
+        uint32_t announcedSequence { 0 };
     };
 
     void releaseSlots()
@@ -365,10 +371,20 @@ struct MediaPlayerPrivateGStreamer::WCVideoFrameBridge {
         stage2BridgeLog("bridge texture new %ux%u handle=%llu (previous %llu)\n", sourceDesc.Width, sourceDesc.Height,
             static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(m_slots[0].handle)),
             static_cast<unsigned long long>(previousHandle));
-        // the second slot is what keeps the writer from waiting for the compositor. one slot still works when
-        // it cannot be created, just with the wait this bridge exists to remove.
-        if (!createSlot(m_slots[1], sourceDesc))
-            stage2BridgeLog("bridge second slot unavailable, the writer will wait again\n");
+        // more slots are what keep the writer from waiting for the compositor. one still works when the rest
+        // cannot be created, just with the wait this bridge exists to remove.
+        // the ring is the only mode that needs the third slot, and 12.4 mb of gpu memory a video is not free,
+        // so the mutex path keeps its two.
+        static const bool ringHandoff = !getenv("WEBKIT_BRIDGE_KEYED_MUTEX");
+        size_t wanted = ringHandoff ? kSlotCount : 2;
+        size_t created = 1;
+        for (size_t slot = 1; slot < wanted; ++slot) {
+            if (!createSlot(m_slots[slot], sourceDesc))
+                break;
+            ++created;
+        }
+        if (created < wanted)
+            stage2BridgeLog("bridge has %zu of %zu slots, the writer drops sooner\n", created, wanted);
         sharedTexture = m_slots[0].texture;
         keyedMutex = m_slots[0].mutex;
         sharedHandle = m_slots[0].handle;
@@ -400,9 +416,27 @@ struct MediaPlayerPrivateGStreamer::WCVideoFrameBridge {
         s_loopWatchdogStreamStage = 23;
         int slotIndex = -1;
         HRESULT acquireResult = E_FAIL;
-        for (unsigned attempt = 0; attempt < 2 && slotIndex < 0; ++attempt) {
-            auto candidate = static_cast<size_t>((m_writeIndex + attempt) % 2);
-            if (!m_slots[candidate].texture || !m_slots[candidate].mutex)
+        // the ring takes no lock at all: a slot is reusable once it is two frames old, which is longer than any
+        // compositor copy measured here (p99 3.3 ms against a 16.7 ms frame), and a writer that cannot find an
+        // old slot drops the frame instead of waiting. dropping is a lost frame, waiting is the freeze: with the
+        // keyed mutex a looping 4k60 clip froze at the first boundary, and with the ring the same page ran 120
+        // boundaries in twenty minutes at 60.0 presents a second with zero stalls and 160 gaps over 25 ms of
+        // 72599. WEBKIT_BRIDGE_KEYED_MUTEX brings the old handoff back for bisecting.
+        static const bool ringMode = !getenv("WEBKIT_BRIDGE_KEYED_MUTEX");
+        for (unsigned attempt = 0; attempt < kSlotCount && slotIndex < 0; ++attempt) {
+            auto candidate = static_cast<size_t>((m_writeIndex + attempt) % kSlotCount);
+            if (!m_slots[candidate].texture)
+                continue;
+            if (ringMode) {
+                if (m_slots[candidate].announcedSequence && sequence < m_slots[candidate].announcedSequence + 2) {
+                    ++m_ringBusy;
+                    continue;
+                }
+                slotIndex = static_cast<int>(candidate);
+                ++m_slotAcquires[candidate];
+                continue;
+            }
+            if (!m_slots[candidate].mutex)
                 continue;
             acquireResult = mutexFree ? S_OK : m_slots[candidate].mutex->AcquireSync(0, acquireTimeoutMs);
             if (acquireResult == S_OK) {
@@ -435,7 +469,7 @@ struct MediaPlayerPrivateGStreamer::WCVideoFrameBridge {
             auto waited = (WTF::MonotonicTime::now() - start).milliseconds();
             ++m_acquireBusyCount;
             if (waited > 5 || !(m_acquireBusyCount % 30))
-                stage2BridgeLog("acquire busy count=%u waited=%.1f ms calls=%u ok=%u hr=0x%08lx deviceRemoved=0x%08lx slotMutex=%p/%p slotHandle=%llu/%llu acq=%u/%u rel=%u/%u reclaims=%u\n", m_acquireBusyCount, waited, m_callCount, m_pushCount, static_cast<unsigned long>(acquireResult), static_cast<unsigned long>(device ? device->GetDeviceRemovedReason() : 0), (void*)m_slots[0].mutex, (void*)m_slots[1].mutex, static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(m_slots[0].handle)), static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(m_slots[1].handle)), m_slotAcquires[0], m_slotAcquires[1], m_slotReleases[0], m_slotReleases[1], m_slotReclaims);
+                stage2BridgeLog("acquire busy count=%u waited=%.1f ms calls=%u ok=%u ring=%d busy=%u seq=%u slots=%u/%u/%u hr=0x%08lx\n", m_acquireBusyCount, waited, m_callCount, m_pushCount, static_cast<int>(ringMode), m_ringBusy, sequence, m_slots[0].announcedSequence, m_slots[1].announcedSequence, m_slots[2].announcedSequence, static_cast<unsigned long>(acquireResult));
             return false;
         }
         auto& slot = m_slots[static_cast<size_t>(slotIndex)];
@@ -485,8 +519,9 @@ struct MediaPlayerPrivateGStreamer::WCVideoFrameBridge {
         sharedTexture = slot.texture;
         keyedMutex = slot.mutex;
         sharedHandle = slot.handle;
-        m_writeIndex = (static_cast<unsigned>(slotIndex) + 1) % 2;
+        m_writeIndex = (static_cast<unsigned>(slotIndex) + 1) % kSlotCount;
         sequence++;
+        slot.announcedSequence = sequence;
         ++m_slotReleases[static_cast<size_t>(slotIndex)];
         auto total = (WTF::MonotonicTime::now() - start).milliseconds();
         m_pushCount++;
@@ -497,14 +532,15 @@ struct MediaPlayerPrivateGStreamer::WCVideoFrameBridge {
         return true;
     }
 
-    Slot m_slots[2];
+    Slot m_slots[kSlotCount];
     unsigned m_writeIndex { 0 };
     // an acquire without a release leaves the key held by this device, which refuses every later acquire
     // with the same timeout and looks exactly like a reader that stopped consuming. counting both sides per
     // slot is the only way to tell those apart from one log line.
-    unsigned m_slotAcquires[2] { 0, 0 };
-    unsigned m_slotReleases[2] { 0, 0 };
+    unsigned m_slotAcquires[kSlotCount] { 0, 0, 0 };
+    unsigned m_slotReleases[kSlotCount] { 0, 0, 0 };
     unsigned m_slotReclaims { 0 };
+    unsigned m_ringBusy { 0 };
     ID3D11Device* device { nullptr };
     ID3D11DeviceContext* context { nullptr };
     ID3D11Texture2D* sharedTexture { nullptr };

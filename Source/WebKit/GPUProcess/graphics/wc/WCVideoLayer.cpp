@@ -748,7 +748,9 @@ void WCVideoLayer::paintToTextureMapper(WebCore::TextureMapper& textureMapper, c
         double unlockMs = 0;
         double bindMs = 0;
         // matches WEBKIT_BRIDGE_NO_MUTEX in the player, for measuring how much of the stall is the mutex.
-        static const bool mutexFree = getenv("WEBKIT_BRIDGE_NO_MUTEX");
+        // the ring handoff in the sink takes no lock, so the compositor takes none either: no acquire and no
+        // release means nothing here can wait for the gpu, which is what held the streaming thread before.
+        static const bool mutexFree = !getenv("WEBKIT_BRIDGE_KEYED_MUTEX");
         if (impl.externalMutex && !mutexFree) {
             acquireResult = impl.externalMutex->AcquireSync(1, 0);
             handoff = acquireResult == S_OK;
@@ -821,7 +823,7 @@ void WCVideoLayer::paintToTextureMapper(WebCore::TextureMapper& textureMapper, c
             impl.context->CopySubresourceRegion(impl.twin, 0, 0, 0, 0, impl.externalTexture, 0, nullptr);
             impl.context->Flush();
             auto c = MonotonicTime::now();
-            if (impl.externalMutex) {
+            if (impl.externalMutex && !mutexFree) {
                 HRESULT readerReleaseResult = impl.externalMutex->ReleaseSync(0);
                 ++impl.externalReleaseCount;
                 if (FAILED(readerReleaseResult)) {

@@ -900,6 +900,10 @@ void WCVideoLayer::paintToTextureMapper(WebCore::TextureMapper& textureMapper, c
             impl.lastCopyTime = copyDone;
             impl.lastCopyMissCount = impl.externalMissCount;
             impl.lastPaintedSequence = impl.externalSequence;
+            // publish the credit after the copy has landed. relaxed is enough: the writer only uses it to pick a
+            // slot it may write, it does not synchronise anything else with it.
+            if (m_credit)
+                m_credit->store(impl.externalSequence, std::memory_order_relaxed);
             m_copyCount++;
             m_bindCount++;
         } else if (!impl.planesBound) {

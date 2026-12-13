@@ -22,6 +22,7 @@
 #include <WebCore/IntSize.h>
 #include <WebCore/ProcessIdentifier.h>
 #include <optional>
+#include <atomic>
 #include <wtf/HashMap.h>
 #include <wtf/NeverDestroyed.h>
 
@@ -44,6 +45,14 @@ public:
     void destroyLayer(uint64_t identifier);
 
 private:
+    // the credit page is created by the web process the moment it learns its layer identifier, so the gpu side
+    // opens it lazily and keeps it for the layer's lifetime.
+    struct CreditPage {
+        HANDLE mapping { nullptr };
+        std::atomic<uint32_t>* value { nullptr };
+    };
+    void attachCreditPage(uint64_t identifier, WCVideoLayer&);
+    HashMap<uint64_t, std::unique_ptr<CreditPage>> m_creditPages;
     HashMap<uint64_t, std::unique_ptr<WCVideoLayer>> m_layers;
     std::optional<WebCore::ProcessIdentifier> m_processIdentifier;
 };

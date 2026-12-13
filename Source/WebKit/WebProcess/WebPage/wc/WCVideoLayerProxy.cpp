@@ -37,6 +37,7 @@ WCVideoLayerProxy::WCVideoLayerProxy()
         return;
     m_identifier = identifier;
     m_lastIdentifier = identifier;
+    createCreditPage(identifier);
     addContentBufferIdentifier(identifier);
     WTFLogAlways("WCVideoLayerProxy: gpu side layer ready, identifier %llu", static_cast<unsigned long long>(identifier));
 }
@@ -81,12 +82,58 @@ void WCVideoLayerProxy::updateVideoFrame(uint64_t sharedHandle, const WebCore::I
 {
     if (!m_identifier || !sharedHandle)
         return;
+    // proof the credit channel works before anything depends on it: the writer side says what it announced and
+    // what the compositor says it has copied. if the second number never moves, nothing may be built on it.
+    static unsigned announcements = 0;
+    ++announcements;
+    if (!(announcements % 120)) {
+        if (FILE* file = fopen("M:/logs/wc-video-layer.txt", "a")) {
+            fprintf(file, "credit announced=%u credit=%u\n", sequence, paintedCredit());
+            fclose(file);
+        }
+    }
     if (auto* connection = WebProcess::singleton().existingGPUProcessConnection())
         connection->connection().send(Messages::GPUConnectionToWebProcess::UpdateWCVideoLayerTexture(m_identifier, sharedHandle, size, sequence), 0);
 }
 
+void WCVideoLayerProxy::createCreditPage(uint64_t identifier)
+{
+    // the gpu process opens this by name the first time it paints the layer, so there is no message, no
+    // generator and no argument plumbed through an existing one. one page, one counter.
+    static const bool creditEnabled = getenv("WEBKIT_VIDEO_CREDIT");
+    if (!creditEnabled)
+        return;
+    WCHAR name[64];
+    swprintf(name, 64, L"Local\carnelian-video-credit-%llx", static_cast<unsigned long long>(identifier));
+    m_creditMapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, 4096, name);
+    if (!m_creditMapping) {
+        WTFLogAlways("WCVideoLayerProxy: credit page could not be created errno=%lu", GetLastError());
+        return;
+    }
+    auto* value = static_cast<std::atomic<uint32_t>*>(MapViewOfFile(m_creditMapping, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, sizeof(std::atomic<uint32_t>)));
+    if (!value) {
+        CloseHandle(m_creditMapping);
+        m_creditMapping = nullptr;
+        return;
+    }
+    value->store(0, std::memory_order_relaxed);
+    m_creditPage.store(value, std::memory_order_release);
+    WTFLogAlways("WCVideoLayerProxy: credit page ready for layer %llx", static_cast<unsigned long long>(identifier));
+}
+
+void WCVideoLayerProxy::releaseCreditPage()
+{
+    if (auto* page = m_creditPage.exchange(nullptr))
+        UnmapViewOfFile(page);
+    if (m_creditMapping) {
+        CloseHandle(m_creditMapping);
+        m_creditMapping = nullptr;
+    }
+}
+
 WCVideoLayerProxy::~WCVideoLayerProxy()
 {
+    releaseCreditPage();
     if (!m_identifier)
         return;
     if (auto* connection = WebProcess::singleton().existingGPUProcessConnection())

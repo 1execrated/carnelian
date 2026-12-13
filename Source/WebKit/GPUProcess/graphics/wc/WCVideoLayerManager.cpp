@@ -17,6 +17,8 @@
 #include "config.h"
 #include "WCVideoLayerManager.h"
 
+#include <windows.h>
+
 #if USE(GRAPHICS_LAYER_WC) && USE(GSTREAMER)
 
 #include "WCContentBufferIdentifier.h"
@@ -42,6 +44,7 @@ std::optional<uint64_t> WCVideoLayerManager::createLayer(WebCore::ProcessIdentif
     auto value = identifier->toUInt64();
     m_processIdentifier = processIdentifier;
     m_layers.add(value, WTF::move(layer));
+    attachCreditPage(value, *m_layers.get(value));
     WTFLogAlways("WCVideoLayerManager: created layer %llu for the web process", static_cast<unsigned long long>(value));
     // a page that plays ads makes and breaks video elements, and each one is a layer with textures behind it.
     // created minus destroyed is the only number that says whether those layers are actually going away.
@@ -86,11 +89,56 @@ void WCVideoLayerManager::updateTexture(uint64_t identifier, uint64_t sharedHand
         fprintf(file, "update texture handle=%llu size=%dx%d seq=%u\n", static_cast<unsigned long long>(sharedHandle), size.width(), size.height(), sequence);
         fclose(file);
     }
+    if (!m_creditPages.contains(identifier))
+        attachCreditPage(identifier, *layer);
     layer->setExternalTexture(sharedHandle, size, sequence);
+}
+
+void WCVideoLayerManager::attachCreditPage(uint64_t identifier, WCVideoLayer& layer)
+{
+    // no message and no generator: both sides derive the name from the layer identifier, the web process
+    // creates it, the gpu process opens it. one relaxed store per painted frame in exchange for a writer that
+    // knows which slot the compositor has finished with.
+    static const bool creditEnabled = getenv("WEBKIT_VIDEO_CREDIT");
+    if (!creditEnabled)
+        return;
+    WCHAR name[64];
+    swprintf(name, 64, L"Local\carnelian-video-credit-%llx", static_cast<unsigned long long>(identifier));
+    HANDLE mapping = OpenFileMappingW(FILE_MAP_READ | FILE_MAP_WRITE, FALSE, name);
+    if (!mapping) {
+        static unsigned openFailures = 0;
+        if (openFailures++ < 8) {
+            if (FILE* file = fopen("M:/logs/wc-video-layer.txt", "a")) {
+                fprintf(file, "credit page not there yet for layer=%llx errno=%lu\n", static_cast<unsigned long long>(identifier), GetLastError());
+                fclose(file);
+            }
+        }
+        return;
+    }
+    auto* value = static_cast<std::atomic<uint32_t>*>(MapViewOfFile(mapping, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, sizeof(std::atomic<uint32_t>)));
+    if (!value) {
+        CloseHandle(mapping);
+        return;
+    }
+    auto page = makeUniqueWithoutFastMallocCheck<CreditPage>();
+    page->mapping = mapping;
+    page->value = value;
+    m_creditPages.add(identifier, WTF::move(page));
+    layer.setCreditPointer(value);
+    if (FILE* file = fopen("M:/logs/wc-video-layer.txt", "a")) {
+        fprintf(file, "credit page attached for layer=%llx\n", static_cast<unsigned long long>(identifier));
+        fclose(file);
+    }
 }
 
 void WCVideoLayerManager::destroyLayer(uint64_t identifier)
 {
+    if (auto page = m_creditPages.take(identifier)) {
+        if (page->value)
+            UnmapViewOfFile(page->value);
+        if (page->mapping)
+            CloseHandle(page->mapping);
+    }
     auto layer = m_layers.take(identifier);
     if (!layer)
         return;

@@ -20,6 +20,7 @@
 
 #include <WebCore/WCMediaPlatformLayer.h>
 #include <atomic>
+#include <windows.h>
 
 namespace WebKit {
 
@@ -43,7 +44,19 @@ public:
     uint64_t ensureSharedTextureHandle(const WebCore::IntSize&) final;
     uint64_t sharedTextureHandle() const final { return m_sharedTextureHandle; }
 
+    // the last sequence the compositor says it copied for this layer. the writer uses it to pick a slot it may
+    // write without ever waiting on the gpu.
+    uint32_t paintedCredit() const
+    {
+        auto* page = m_creditPage.load(std::memory_order_acquire);
+        return page ? page->load(std::memory_order_relaxed) : 0;
+    }
+
 private:
+    void createCreditPage(uint64_t identifier);
+    void releaseCreditPage();
+    HANDLE m_creditMapping { nullptr };
+    mutable std::atomic<std::atomic<uint32_t>*> m_creditPage { nullptr };
     uint64_t m_identifier { 0 };
     mutable std::atomic<uint64_t> m_sharedTextureHandle { 0 };
     uint64_t m_lastIdentifier { 0 };

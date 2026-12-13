@@ -47,6 +47,9 @@ public:
 
     // the real frame source, a keyed mutex shared texture from the web process player.
     void setExternalTexture(uint64_t sharedHandle, const WebCore::IntSize&, uint32_t sequence);
+    // the credit the writer needs: the last sequence this layer actually copied for a paint. it lives in a
+    // named page shared with the web process, so publishing it costs one relaxed store and no message.
+    void setCreditPointer(std::atomic<uint32_t>* credit) { m_credit = credit; }
 
     // tier 2 seam, the gpu process allocates the shared texture and the web process opens the handle.
     void* createOwnedSharedTexture(const WebCore::IntSize&);
@@ -70,6 +73,7 @@ private:
     bool m_initialized { false };
     bool m_syntheticInitialized { false };
     bool m_failed { false };
+    std::atomic<uint32_t>* m_credit { nullptr };
     unsigned m_copyCount { 0 };
     unsigned m_bindCount { 0 };
     unsigned m_paintEntries { 0 };

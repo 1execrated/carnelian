@@ -173,6 +173,7 @@ WebKitBrowserWindow::WebKitBrowserWindow(BrowserWindowClient& client, WKPageConf
     navigationClient.base.clientInfo = this;
     navigationClient.decidePolicyForNavigationResponse = decidePolicyForNavigationResponse;
     navigationClient.didFailProvisionalNavigation = didFailProvisionalNavigation;
+    navigationClient.webProcessDidCrash = webProcessDidCrash;
     navigationClient.didReceiveAuthenticationChallenge = didReceiveAuthenticationChallenge;
     navigationClient.navigationActionDidBecomeDownload = navigationActionDidBecomeDownload;
     navigationClient.navigationResponseDidBecomeDownload = navigationResponseDidBecomeDownload;
@@ -542,14 +543,62 @@ void WebKitBrowserWindow::decidePolicyForNavigationResponse(WKPageRef, WKNavigat
     }
 }
 
+// every failure the ui process knows about used to reach a message box and nothing else, so a browser that
+// showed "the url can't be shown" or died in a helper process left no trace to read afterwards. one file,
+// one line per event, written before the dialog so the dialog can be dismissed without losing the record.
+static void uiErrorLog(const char* format, ...)
+{
+    va_list args;
+    va_start(args, format);
+    if (FILE* file = fopen("M:/logs/ui-errors.txt", "a")) {
+        SYSTEMTIME now;
+        GetLocalTime(&now);
+        fprintf(file, "%02u:%02u:%02u.%03u ", now.wHour, now.wMinute, now.wSecond, now.wMilliseconds);
+        vfprintf(file, format, args);
+        fclose(file);
+    }
+    va_end(args);
+}
+
+static void uiErrorLogWide(const char* label, const wchar_t* value)
+{
+    if (!value)
+        value = L"(null)";
+    int size = WideCharToMultiByte(CP_UTF8, 0, value, -1, nullptr, 0, nullptr, nullptr);
+    if (size <= 1) {
+        uiErrorLog("%s=(empty)\n", label);
+        return;
+    }
+    char* utf8 = static_cast<char*>(malloc(static_cast<size_t>(size)));
+    if (!utf8)
+        return;
+    WideCharToMultiByte(CP_UTF8, 0, value, -1, utf8, size, nullptr, nullptr);
+    uiErrorLog("%s=%s\n", label, utf8);
+    free(utf8);
+}
+
+void WebKitBrowserWindow::webProcessDidCrash(WKPageRef, const void*)
+{
+    // a helper that never loaded its dlls, died of a heap fault, or was killed by the platform all look the
+    // same from outside: the page stops and nothing is written down. this is the line that says it happened.
+    uiErrorLog("web process crashed or was terminated\n");
+}
+
 void WebKitBrowserWindow::didFailProvisionalNavigation(WKPageRef, WKNavigationRef, WKErrorRef error, WKTypeRef, const void* clientInfo)
 {
     auto& thisWindow = toWebKitBrowserWindow(clientInfo);
+    auto description = createString(adoptWK(WKErrorCopyLocalizedDescription(error)).get());
+    auto domain = createString(adoptWK(WKErrorCopyDomain(error)).get());
+    auto failingURL = createString(adoptWK(WKErrorCopyFailingURL(error)).get());
+    uiErrorLog("navigation failed: code=%d\n", WKErrorGetErrorCode(error));
+    uiErrorLogWide("  description", description.c_str());
+    uiErrorLogWide("  domain", domain.c_str());
+    uiErrorLogWide("  url", failingURL.c_str());
     std::wstringstream text;
-    text << createString(adoptWK(WKErrorCopyLocalizedDescription(error)).get()) << std::endl;
+    text << description << std::endl;
     text << L"Error Code: " << WKErrorGetErrorCode(error) << std::endl;
-    text << L"Domain: " << createString(adoptWK(WKErrorCopyDomain(error)).get()) << std::endl;
-    text << L"Failing URL: " << createString(adoptWK(WKErrorCopyFailingURL(error)).get());
+    text << L"Domain: " << domain << std::endl;
+    text << L"Failing URL: " << failingURL;
     MessageBox(thisWindow.m_hMainWnd, text.str().c_str(), L"Provisional Navigation Failure", MB_OK | MB_ICONWARNING);
 }
 

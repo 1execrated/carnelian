@@ -34,9 +34,54 @@
 #include "WebKitBrowserWindow.h"
 #include <wtf/RunLoop.h>
 
+// the first line of every session, written before anything else can fail. it exists because the failure that
+// costs the most time here is a helper process that never starts: the browser window draws, the page stays
+// blank, a system dialog names one dll, and not one carnelian log is created because the process that would
+// write them is the one that could not load. this line says which executable ran, where it lives and whether
+// the gstreamer runtime is actually beside it, which is the difference between a working launch and that
+// dialog.
+static void writeStartupBanner()
+{
+    wchar_t exePath[MAX_PATH] = { 0 };
+    GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+
+    wchar_t exeDir[MAX_PATH] = { 0 };
+    wcscpy_s(exeDir, exePath);
+    if (wchar_t* slash = wcsrchr(exeDir, L'\\'))
+        *slash = 0;
+
+    wchar_t probe[MAX_PATH] = { 0 };
+    swprintf_s(probe, L"%s\\gstapp-1.0-0.dll", exeDir);
+    bool staged = GetFileAttributesW(probe) != INVALID_FILE_ATTRIBUTES;
+
+    wchar_t plugins[MAX_PATH] = { 0 };
+    swprintf_s(plugins, L"%s\\..\\lib\\gstreamer-1.0", exeDir);
+    bool pluginsStaged = GetFileAttributesW(plugins) != INVALID_FILE_ATTRIBUTES;
+
+    if (FILE* file = fopen("M:/logs/ui-errors.txt", "a")) {
+        SYSTEMTIME now;
+        GetLocalTime(&now);
+        fprintf(file, "%02u:%02u:%02u.%03u browser started pid=%lu\n", now.wHour, now.wMinute, now.wSecond,
+            now.wMilliseconds, GetCurrentProcessId());
+        fprintf(file, "  gstreamer runtime beside the exe: %s\n", staged ? "yes" : "NO - helper processes will fail to load");
+        fprintf(file, "  gstreamer plugins beside the exe: %s\n", pluginsStaged ? "yes" : "NO - decoding will have no elements");
+        wchar_t* wide = exePath;
+        int size = WideCharToMultiByte(CP_UTF8, 0, wide, -1, nullptr, 0, nullptr, nullptr);
+        if (size > 1) {
+            if (char* utf8 = static_cast<char*>(malloc(static_cast<size_t>(size)))) {
+                WideCharToMultiByte(CP_UTF8, 0, wide, -1, utf8, size, nullptr, nullptr);
+                fprintf(file, "  exe: %s\n", utf8);
+                free(utf8);
+            }
+        }
+        fclose(file);
+    }
+}
+
 int WINAPI wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE, _In_ LPWSTR, _In_ int nCmdShow)
 {
     hInst = hInstance;
+    writeStartupBanner();
 #ifdef _CRTDBG_MAP_ALLOC
     _CrtSetReportFile(_CRT_WARN, _CRTDBG_FILE_STDERR);
     _CrtSetReportMode(_CRT_WARN, _CRTDBG_MODE_FILE);

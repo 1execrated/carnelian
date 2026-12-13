@@ -364,14 +364,16 @@ struct MediaPlayerPrivateGStreamer::WCVideoFrameBridge {
             if (!m_slots[candidate].texture || !m_slots[candidate].mutex)
                 continue;
             acquireResult = mutexFree ? S_OK : m_slots[candidate].mutex->AcquireSync(0, acquireTimeoutMs);
-            if (acquireResult == S_OK)
+            if (acquireResult == S_OK) {
                 slotIndex = static_cast<int>(candidate);
+                ++m_slotAcquires[candidate];
+            }
         }
         if (slotIndex < 0) {
             auto waited = (WTF::MonotonicTime::now() - start).milliseconds();
             ++m_acquireBusyCount;
             if (waited > 5 || !(m_acquireBusyCount % 30))
-                stage2BridgeLog("acquire busy count=%u waited=%.1f ms calls=%u ok=%u hr=0x%08lx deviceRemoved=0x%08lx slotMutex=%p/%p slotHandle=%llu/%llu\n", m_acquireBusyCount, waited, m_callCount, m_pushCount, static_cast<unsigned long>(acquireResult), static_cast<unsigned long>(device ? device->GetDeviceRemovedReason() : 0), (void*)m_slots[0].mutex, (void*)m_slots[1].mutex, static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(m_slots[0].handle)), static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(m_slots[1].handle)));
+                stage2BridgeLog("acquire busy count=%u waited=%.1f ms calls=%u ok=%u hr=0x%08lx deviceRemoved=0x%08lx slotMutex=%p/%p slotHandle=%llu/%llu acq=%u/%u rel=%u/%u\n", m_acquireBusyCount, waited, m_callCount, m_pushCount, static_cast<unsigned long>(acquireResult), static_cast<unsigned long>(device ? device->GetDeviceRemovedReason() : 0), (void*)m_slots[0].mutex, (void*)m_slots[1].mutex, static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(m_slots[0].handle)), static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(m_slots[1].handle)), m_slotAcquires[0], m_slotAcquires[1], m_slotReleases[0], m_slotReleases[1]);
             return false;
         }
         auto& slot = m_slots[static_cast<size_t>(slotIndex)];
@@ -421,6 +423,7 @@ struct MediaPlayerPrivateGStreamer::WCVideoFrameBridge {
         sharedHandle = slot.handle;
         m_writeIndex = (static_cast<unsigned>(slotIndex) + 1) % 2;
         sequence++;
+        ++m_slotReleases[static_cast<size_t>(slotIndex)];
         auto total = (WTF::MonotonicTime::now() - start).milliseconds();
         m_pushCount++;
         if (!(m_pushCount % 60))
@@ -430,6 +433,11 @@ struct MediaPlayerPrivateGStreamer::WCVideoFrameBridge {
 
     Slot m_slots[2];
     unsigned m_writeIndex { 0 };
+    // an acquire without a release leaves the key held by this device, which refuses every later acquire
+    // with the same timeout and looks exactly like a reader that stopped consuming. counting both sides per
+    // slot is the only way to tell those apart from one log line.
+    unsigned m_slotAcquires[2] { 0, 0 };
+    unsigned m_slotReleases[2] { 0, 0 };
     ID3D11Device* device { nullptr };
     ID3D11DeviceContext* context { nullptr };
     ID3D11Texture2D* sharedTexture { nullptr };

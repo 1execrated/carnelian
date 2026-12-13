@@ -110,6 +110,7 @@ struct WCVideoLayer::Impl {
     uint32_t externalSequence { 0 };
     bool externalPaintWaitLogged { false };
     unsigned externalPaintCount { 0 };
+    unsigned externalMissCount { 0 };
     ID3D11Texture2D* externalTexture { nullptr };
     IDXGIKeyedMutex* externalMutex { nullptr };
 
@@ -622,6 +623,8 @@ void WCVideoLayer::paintToTextureMapper(WebCore::TextureMapper& textureMapper, c
         impl.externalPaintCount++;
         auto copyStart = MonotonicTime::now();
         bool handoff = !impl.externalMutex || impl.externalMutex->AcquireSync(1, 0) == S_OK;
+        if (!handoff)
+            impl.externalMissCount++;
         if (handoff) {
             auto a = MonotonicTime::now();
             releasePlanes();
@@ -657,8 +660,9 @@ void WCVideoLayer::paintToTextureMapper(WebCore::TextureMapper& textureMapper, c
             externalSourceLog("external paint has no planes bound, skipping\n");
             return;
         }
-        if (impl.externalPaintCount <= 5 || !(impl.externalPaintCount % 300))
-            externalSourceLog("external paint %u handoff=%d copycount=%u planes=%d\n", impl.externalPaintCount, handoff ? 1 : 0, m_copyCount, impl.planesBound ? 1 : 0);
+        if (impl.externalPaintCount <= 5 || !(impl.externalPaintCount % 120))
+            externalSourceLog("external paint %u handoff=%d misses=%u copycount=%u planes=%d seq=%u\n", impl.externalPaintCount,
+                handoff ? 1 : 0, impl.externalMissCount, m_copyCount, impl.planesBound ? 1 : 0, impl.externalSequence);
         auto copyTime = impl.copyTimes.isEmpty() ? 0.0 : impl.copyTimes.last();
         if (impl.copyTimes.size() >= 120) {
             auto copyTimes = impl.copyTimes;

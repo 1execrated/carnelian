@@ -4846,9 +4846,26 @@ void MediaPlayerPrivateGStreamer::pushFrameToWCPlatformLayer(GRefPtr<GstSample>&
             if (RefPtr player = protectedThis->m_player.get())
                 player->repaint();
         });
-    } else if (!m_wcBridgeWarned) {
-        m_wcBridgeWarned = true;
-        stage2BridgeLog("could not share the decoded frame (ensure or push failed)\n");
+    } else {
+        if (!m_wcBridgeWarned) {
+            m_wcBridgeWarned = true;
+            stage2BridgeLog("could not share the decoded frame (ensure or push failed)\n");
+        }
+        // a refused handoff used to be permanent for the stream, because the compositor only learns
+        // that a new frame exists from a successful push, so one missed acquire stopped painting for
+        // good and every later frame starved. asking for a repaint is what breaks that circle.
+        static const bool repairEnabled = getenv("WEBKIT_STAGE2_REPAINT");
+        auto now = MonotonicTime::now();
+        if (repairEnabled && (m_wcLastFailureRepaint.isNaN() || now - m_wcLastFailureRepaint > 16_ms)) {
+            m_wcLastFailureRepaint = now;
+            RunLoop::mainSingleton().dispatch([weakThis = ThreadSafeWeakPtr { *this }]() mutable {
+                RefPtr protectedThis = weakThis.get();
+                if (!protectedThis)
+                    return;
+                if (RefPtr player = protectedThis->m_player.get())
+                    player->repaint();
+            });
+        }
     }
     source->Release();
 }

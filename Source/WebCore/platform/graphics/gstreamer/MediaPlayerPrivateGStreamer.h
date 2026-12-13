@@ -473,6 +473,7 @@ protected:
     std::atomic<bool> m_wcAcceleratedPath { false };
     bool m_wcBridgeWarned { false };
     bool m_wcBridgeFormatLogged { false };
+    MonotonicTime m_wcLastFailureRepaint;
     bool m_wcBridgeFrameLogged { false };
     unsigned m_wcBridgePushCount { 0 };
     unsigned m_wcBridgeCalls { 0 };

@@ -2671,6 +2671,32 @@ void MediaPlayerPrivateGStreamer::handleMessage(GstMessage* message)
                 err->domain, err->code, GST_OBJECT_NAME(GST_MESSAGE_SRC(message)));
             break;
         }
+        // a looping player meets gst_qtdemux_loop's "Internal data stream error" at a boundary every few
+        // hundred frames, and today that ends playback with a format error in the page over a file that is
+        // perfectly fine. restart the pipeline instead, bounded so a genuinely broken file cannot spin.
+        static const bool loopRecoveryDisabled = getenv("WEBKIT_NO_LOOP_RECOVERY");
+        if (!loopRecoveryDisabled && player && player->isLooping() && m_playbackRate && !isMediaSource()
+            && g_error_matches(err.get(), GST_STREAM_ERROR, GST_STREAM_ERROR_FAILED)
+            && m_wcLoopRecoveryCount < 8
+            && (m_wcLastLoopRecovery.isNaN() || MonotonicTime::now() - m_wcLastLoopRecovery > 4_s)) {
+            ++m_wcLoopRecoveryCount;
+            m_wcLastLoopRecovery = MonotonicTime::now();
+            seekLog("bus ERROR loop recovery %u: %s from %s\n", m_wcLoopRecoveryCount, err->message,
+                GST_OBJECT_NAME(GST_MESSAGE_SRC(message)));
+            m_didErrorOccur = false;
+            m_isEndReached = false;
+            m_isSeeking = false;
+            m_isSeekPending = false;
+            m_shouldResetPipeline = true;
+            changePipelineState(GST_STATE_READY);
+            setPlaybinURL(m_url);
+            m_shouldResetPipeline = false;
+            if (!m_isPaused)
+                changePipelineState(GST_STATE_PLAYING);
+            g_free(errorDebug);
+            return;
+        }
+
         if (g_error_matches(err.get(), GST_STREAM_ERROR, GST_STREAM_ERROR_DECRYPT_NOKEY)) {
             GST_DEBUG_OBJECT(pipeline(), "Ignoring decryption no-key error, the MediaKeySession will emit an updated keystatuses event");
             break;

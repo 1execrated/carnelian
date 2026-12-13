@@ -493,6 +493,10 @@ protected:
     unsigned m_wcRepairCount { 0 };
     unsigned m_wcRepairAttempts { 0 };
     bool m_wcGpuTextureRequested { false };
+    // a looping player that meets the demuxer's internal stream error restarts instead of failing the page,
+    // and these two bound it: eight restarts a session, at least four seconds apart.
+    unsigned m_wcLoopRecoveryCount { 0 };
+    MonotonicTime m_wcLastLoopRecovery;
 #endif
 
     mutable IntSize m_videoSizeFromCaps;

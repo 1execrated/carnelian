@@ -33,9 +33,9 @@ namespace WebKit {
 // pbuffer surfaces that expose it to the compositor as gl textures, and the gpu copy from a decoded
 // frame into the twin. no cpu pixels, the compositor only ever sees the gl textures.
 //
-// two sources, the synthetic one it decodes itself under WEBKIT_STAGE2_TEXTURE_TEST so the compositor
-// path can be measured before any player moves, and the real one, a shared texture handle from the
-// web process player, handed over by the WCVideoLayerManager.
+// two sources, the real one, a shared texture handle from the web process player, handed over by the
+// WCVideoLayerManager, and a synthetic clip it decodes itself under WEBKIT_STAGE2_SYNTHETIC so the
+// compositor path can be measured on its own. the synthetic one never feeds a page's video.
 class WCVideoLayer final : public WebCore::TextureMapperPlatformLayer {
     WTF_MAKE_TZONE_ALLOCATED(WCVideoLayer);
 public:
@@ -61,6 +61,7 @@ private:
     bool openExternalTexture();
     void destroySyntheticSource();
     void releasePlanes();
+    void destroyPlanes();
     bool bindPlanes();
 
     struct Impl;
@@ -70,6 +71,7 @@ private:
     bool m_failed { false };
     unsigned m_copyCount { 0 };
     unsigned m_bindCount { 0 };
+    unsigned m_paintEntries { 0 };
 };
 
 } // namespace WebKit

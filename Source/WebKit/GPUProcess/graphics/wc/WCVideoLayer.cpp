@@ -60,12 +60,23 @@ static void externalSourceLog(const char* format, ...)
     va_end(args);
 }
 
-// bt709 limited range, the texture mapper shader does vec4(y, u, v, 1) * matrix.
+// the synthetic clip is only for measuring the compositor on its own now. it must never stand in for a
+// page frame again, that is what hid a dead last hop for three weeks.
+static bool syntheticSourceEnabled()
+{
+    static bool enabled = getenv("WEBKIT_STAGE2_SYNTHETIC");
+    return enabled;
+}
+
+// bt709 limited range, the texture mapper shader does vec4(y, u, v, 1) * matrix and glUniformMatrix4fv
+// reads this column major, so it is laid out as the transpose of the r g b row formulas. the first
+// version had it the other way round and every frame came out yellow, which only a solid red clip
+// showed up for what it was.
 static const std::array<GLfloat, 16> bt709YUVToRGBMatrix {
-    1.164383f, 1.164383f, 1.164383f, 0.0f,
-    0.0f, -0.213249f, 2.112402f, 0.0f,
-    1.792741f, -0.532909f, 0.0f, 0.0f,
-    -0.9694358f, 0.3000137f, -1.1292663f, 1.0f,
+    1.164383f, 0.0f, 1.792741f, -0.9694358f,
+    1.164383f, -0.213249f, -0.532909f, 0.3000137f,
+    1.164383f, 2.112402f, 0.0f, -1.1292663f,
+    0.0f, 0.0f, 0.0f, 1.0f,
 };
 
 struct WCVideoLayer::Impl {
@@ -75,6 +86,7 @@ struct WCVideoLayer::Impl {
     EGLSurface surfaces[2] { EGL_NO_SURFACE, EGL_NO_SURFACE };
     GLuint textures[2] { 0, 0 };
     bool planesBound { false };
+    bool planesStale { false };
     bool bindOnce { false };
 
     ID3D11Device* device { nullptr };
@@ -176,6 +188,10 @@ bool WCVideoLayer::ensureCompositorResources()
         return false;
     }
     impl.device = reinterpret_cast<ID3D11Device*>(d3dAttrib);
+    // the immediate context used to be created by the synthetic source, which left the whole external
+    // path unable to copy once the synthetic stopped running. it belongs to the compositor resources.
+    if (impl.device && !impl.context)
+        impl.device->GetImmediateContext(&impl.context);
 
     EGLint configId = 0;
     if (!eglQueryContext(impl.display, eglGetCurrentContext(), EGL_CONFIG_ID, &configId)) {
@@ -309,8 +325,10 @@ bool WCVideoLayer::ensureSyntheticSource()
         WTFLogAlways("WCVideoLayer: could not create the renderable twin, 0x%08lx", static_cast<unsigned long>(hr));
         return false;
     }
+    impl.planesStale = true;
 
-    impl.device->GetImmediateContext(&impl.context);
+    if (!impl.context)
+        impl.device->GetImmediateContext(&impl.context);
     if (!impl.context)
         return false;
 
@@ -358,6 +376,7 @@ bool WCVideoLayer::openExternalTexture()
     if (impl.twin)
         impl.twin->Release();
     impl.twin = twin;
+    impl.planesStale = true;
     impl.externalTexture = texture;
     impl.externalMutex = mutex;
     impl.width = sourceDesc.Width;
@@ -429,6 +448,7 @@ void* WCVideoLayer::createOwnedSharedTexture(const WebCore::IntSize& size)
     if (impl.externalMutex)
         impl.externalMutex->Release();
     impl.twin = twin;
+    impl.planesStale = true;
     impl.externalTexture = texture;
     impl.externalMutex = mutex;
     impl.externalOwned = true;
@@ -497,9 +517,36 @@ void WCVideoLayer::releasePlanes()
     impl.planesBound = false;
 }
 
+void WCVideoLayer::destroyPlanes()
+{
+    auto& impl = *m_impl;
+    if (impl.display == EGL_NO_DISPLAY)
+        return;
+    for (int plane = 0; plane < 2; plane++) {
+        if (impl.surfaces[plane] != EGL_NO_SURFACE) {
+            if (impl.textures[plane]) {
+                glBindTexture(GL_TEXTURE_2D, impl.textures[plane]);
+                eglReleaseTexImage(impl.display, impl.surfaces[plane], EGL_BACK_BUFFER);
+            }
+            eglDestroySurface(impl.display, impl.surfaces[plane]);
+            impl.surfaces[plane] = EGL_NO_SURFACE;
+        }
+        if (impl.textures[plane]) {
+            glDeleteTextures(1, &impl.textures[plane]);
+            impl.textures[plane] = 0;
+        }
+    }
+    impl.planesBound = false;
+    impl.planesStale = false;
+}
+
 bool WCVideoLayer::bindPlanes()
 {
     auto& impl = *m_impl;
+    // the pbuffer is created against whichever twin existed first, so a twin swap has to tear the
+    // planes down or the compositor keeps sampling the old texture
+    if (impl.planesStale)
+        destroyPlanes();
     for (int plane = 0; plane < 2; plane++) {
         if (impl.surfaces[plane] == EGL_NO_SURFACE) {
             EGLint attribs[] = {
@@ -533,6 +580,12 @@ bool WCVideoLayer::bindPlanes()
 
 void WCVideoLayer::paintToTextureMapper(WebCore::TextureMapper& textureMapper, const WebCore::FloatRect& targetRect, const WebCore::TransformationMatrix& modelViewMatrix, float opacity)
 {
+    ++m_paintEntries;
+    if (m_paintEntries <= 5 || !(m_paintEntries % 300))
+        externalSourceLog("paint entry %u failed=%d init=%d external=%d handle=%llu\n", m_paintEntries,
+            m_failed ? 1 : 0, m_initialized ? 1 : 0, m_impl->externalMode ? 1 : 0,
+            static_cast<unsigned long long>(m_impl->pendingHandle));
+
     if (m_failed)
         return;
 
@@ -627,6 +680,14 @@ void WCVideoLayer::paintToTextureMapper(WebCore::TextureMapper& textureMapper, c
 
         std::array<GLuint, 2> textures { impl.textures[0], impl.textures[1] };
         textureMapper.drawTextureSemiPlanarYUV(textures, false, bt709YUVToRGBMatrix, { }, targetRect, modelViewMatrix, opacity, WebCore::TextureMapper::TransferFunction::Bt709);
+        return;
+    }
+
+    if (!syntheticSourceEnabled()) {
+        if (!impl.externalPaintWaitLogged) {
+            impl.externalPaintWaitLogged = true;
+            externalSourceLog("no external frame yet, synthetic source off, painting nothing\n");
+        }
         return;
     }
 

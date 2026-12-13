@@ -4739,8 +4739,8 @@ void MediaPlayerPrivateGStreamer::paint(GraphicsContext& context, const FloatRec
 #if PLATFORM(WIN) && USE(GRAPHICS_LAYER_WC)
 static bool wcStage2TexturePathEnabled()
 {
-    static bool enabled = getenv("WEBKIT_STAGE2_TEXTURE_TEST");
-    return enabled;
+    static bool disabled = getenv("WEBKIT_STAGE2_OFF");
+    return !disabled;
 }
 
 #if PLATFORM(WIN) && USE(GRAPHICS_LAYER_WC)
@@ -4797,6 +4797,16 @@ void MediaPlayerPrivateGStreamer::pushFrameToWCPlatformLayer(GRefPtr<GstSample>&
         resource->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&source));
     if (!source)
         return;
+    if (!m_wcBridgeFormatLogged) {
+        m_wcBridgeFormatLogged = true;
+        auto* caps = gst_sample_get_caps(sample.get());
+        gchar* capsString = caps ? gst_caps_to_string(caps) : nullptr;
+        D3D11_TEXTURE2D_DESC loggedDesc { };
+        source->GetDesc(&loggedDesc);
+        stage2BridgeLog("bridge frame format=%u %ux%u caps=%s\n", static_cast<unsigned>(loggedDesc.Format),
+            loggedDesc.Width, loggedDesc.Height, capsString ? capsString : "none");
+        g_free(capsString);
+    }
     D3D11_TEXTURE2D_DESC desc { };
     source->GetDesc(&desc);
     uint32_t subresource = gst_d3d11_memory_get_subresource_index(d3dMemory);

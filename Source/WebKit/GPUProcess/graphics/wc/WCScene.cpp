@@ -299,34 +299,17 @@ void WCScene::repaintLastFrame()
     if (!m_context->makeContextCurrent())
         return;
     glViewport(0, 0, m_lastViewport.width(), m_lastViewport.height());
-    // written before each step so a paint that never comes back still says what it was doing
-    static const MonotonicTime s_stageStart = MonotonicTime::now();
-    static const bool s_stageLogEnabled = getenv("WEBKIT_SCENE_STAGE_LOG");
-    auto stageLog = [](const char* what) {
-        if (!s_stageLogEnabled)
-            return;
-        if (FILE* file = fopen("M:/logs/scene-stage.txt", "a")) {
-            fprintf(file, "%.1f %s\n", (MonotonicTime::now() - s_stageStart).milliseconds(), what);
-            fclose(file);
-        }
-    };
-    stageLog("enter");
     auto paintStart = MonotonicTime::now();
     m_textureMapper->beginPainting(WebCore::TextureMapper::FlipY::No, nullptr);
     if (!m_rootLayerID)
         return;
     auto root = m_layers.get(*m_rootLayerID);
-    if (root) {
-        stageLog("root paint");
+    if (root)
         root->texmapLayer.paint(*m_textureMapper);
-        stageLog("root painted");
-    }
     m_textureMapper->endPainting();
     auto paintTime = (MonotonicTime::now() - paintStart).milliseconds();
-    stageLog("swap");
     auto swapStart = MonotonicTime::now();
     m_context->swapBuffers();
-    stageLog("swapped");
     auto swapTime = (MonotonicTime::now() - swapStart).milliseconds();
     m_paintCompletionCount++;
     if (m_presentTickEvent)

@@ -652,21 +652,13 @@ void WCVideoLayer::paintToTextureMapper(WebCore::TextureMapper& textureMapper, c
         }
 
         impl.externalPaintCount++;
-        // written before each step so a paint that never comes back still says which call it is in
-        bool verboseStage = impl.externalPaintCount <= 3 || !(impl.externalPaintCount % 30);
-        if (verboseStage)
-            externalSourceLog("stage %u enter\n", impl.externalPaintCount);
         auto copyStart = MonotonicTime::now();
         HRESULT acquireResult = S_OK;
         bool handoff = true;
         if (impl.externalMutex) {
-            // a couple of milliseconds covers the player copying its frame in and costs nothing next
-            // to the swap, where a zero wait used to throw the paint away every time it overlapped
-            acquireResult = impl.externalMutex->AcquireSync(1, 2);
+            acquireResult = impl.externalMutex->AcquireSync(1, 0);
             handoff = acquireResult == S_OK;
-            if (verboseStage)
-                externalSourceLog("stage %u acquire hr=0x%08lx\n", impl.externalPaintCount, static_cast<unsigned long>(acquireResult));
-            if (!handoff && (impl.externalMissCount < 4 || !(impl.externalMissCount % 20)))
+            if (!handoff && (impl.externalMissCount < 4 || !(impl.externalMissCount % 240)))
                 externalSourceLog("compositor acquire miss hr=0x%08lx count=%u\n", static_cast<unsigned long>(acquireResult), impl.externalMissCount);
         }
         if (!handoff) {
@@ -681,24 +673,14 @@ void WCVideoLayer::paintToTextureMapper(WebCore::TextureMapper& textureMapper, c
         }
         if (handoff) {
             auto a = MonotonicTime::now();
-            if (verboseStage)
-                externalSourceLog("stage %u releasePlanes\n", impl.externalPaintCount);
             releasePlanes();
             auto b = MonotonicTime::now();
-            if (verboseStage)
-                externalSourceLog("stage %u copy\n", impl.externalPaintCount);
             impl.context->CopySubresourceRegion(impl.twin, 0, 0, 0, 0, impl.externalTexture, 0, nullptr);
-            if (verboseStage)
-                externalSourceLog("stage %u flush\n", impl.externalPaintCount);
             impl.context->Flush();
             auto c = MonotonicTime::now();
-            if (verboseStage)
-                externalSourceLog("stage %u unlock\n", impl.externalPaintCount);
             if (impl.externalMutex)
                 impl.externalMutex->ReleaseSync(0);
             auto d = MonotonicTime::now();
-            if (verboseStage)
-                externalSourceLog("stage %u bind\n", impl.externalPaintCount);
             if (!bindPlanes()) {
                 m_failed = true;
                 externalSourceLog("LATCHED m_failed after bindPlanes paint=%u copies=%u binds=%u\n", impl.externalPaintCount, m_copyCount, m_bindCount);
@@ -725,11 +707,11 @@ void WCVideoLayer::paintToTextureMapper(WebCore::TextureMapper& textureMapper, c
             externalSourceLog("external paint has no planes bound, skipping\n");
             return;
         }
-        if (impl.externalPaintCount <= 5 || !(impl.externalPaintCount % 30))
+        if (impl.externalPaintCount <= 5 || !(impl.externalPaintCount % 120))
             externalSourceLog("external paint %u handoff=%d misses=%u copycount=%u planes=%d seq=%u\n", impl.externalPaintCount,
                 handoff ? 1 : 0, impl.externalMissCount, m_copyCount, impl.planesBound ? 1 : 0, impl.externalSequence);
         auto copyTime = impl.copyTimes.isEmpty() ? 0.0 : impl.copyTimes.last();
-        if (impl.copyTimes.size() >= 30) {
+        if (impl.copyTimes.size() >= 120) {
             auto copyTimes = impl.copyTimes;
             impl.copyTimes.clear();
             std::sort(copyTimes.begin(), copyTimes.end());

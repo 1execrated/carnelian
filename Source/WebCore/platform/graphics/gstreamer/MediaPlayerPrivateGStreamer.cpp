@@ -5033,6 +5033,38 @@ void MediaPlayerPrivateGStreamer::pushFrameToWCPlatformLayer(GRefPtr<GstSample>&
     source->Release();
 }
 
+void MediaPlayerPrivateGStreamer::checkWCBridgeProgress()
+{
+#if PLATFORM(WIN) && USE(GRAPHICS_LAYER_WC)
+    auto now = MonotonicTime::now();
+    if (m_wcFrameBridge && m_wcFrameBridge->m_pushCount != m_wcStallLastPush) {
+        m_wcStallLastPush = m_wcFrameBridge->m_pushCount;
+        m_wcStallLastProgress = now;
+        m_wcStallLogged = false;
+        return;
+    }
+    if (m_wcStallLastProgress.isNaN()) {
+        m_wcStallLastProgress = now;
+        return;
+    }
+    if (now - m_wcStallLastProgress < 2_s || m_wcStallLogged || !m_wcFrameBridge)
+        return;
+    m_wcStallLogged = true;
+    GstState pipelineState = GST_STATE_VOID_PENDING;
+    GstState pending = GST_STATE_VOID_PENDING;
+    if (pipeline())
+        gst_element_get_state(pipeline(), &pipelineState, &pending, 0);
+    GstState sinkState = GST_STATE_VOID_PENDING;
+    if (m_videoSink)
+        gst_element_get_state(m_videoSink.get(), &sinkState, nullptr, 0);
+    auto position = currentTime();
+    stage2BridgeLog("stall pushes=%u calls=%u pipeline=%s pending=%s sink=%s position=%.2f duration=%.2f\n",
+        m_wcFrameBridge->m_pushCount, m_wcFrameBridge->m_callCount,
+        gst_element_state_get_name(pipelineState), gst_element_state_get_name(pending),
+        gst_element_state_get_name(sinkState), position.toDouble(), duration().toDouble());
+#endif
+}
+
 PlatformLayer* MediaPlayerPrivateGStreamer::platformLayer()
 {
     if (!wcStage2TexturePathEnabled())
@@ -5042,6 +5074,15 @@ PlatformLayer* MediaPlayerPrivateGStreamer::platformLayer()
         if (m_wcPlatformLayer)
             m_wcAcceleratedPath = true;
     }
+#if PLATFORM(WIN) && USE(GRAPHICS_LAYER_WC)
+    if (!m_wcStallTimer) {
+        m_wcStallTimer = makeUnique<RunLoop::Timer>(RunLoop::mainSingleton(), "WCBridgeStall"_s, [weakThis = ThreadSafeWeakPtr { *this }]() mutable {
+            if (RefPtr protectedThis = weakThis.get())
+                protectedThis->checkWCBridgeProgress();
+        });
+        m_wcStallTimer->startRepeating(1_s);
+    }
+#endif
     return m_wcPlatformLayer.get();
 }
 

@@ -479,6 +479,13 @@ protected:
     unsigned m_wcBridgeCalls { 0 };
     unsigned m_wcSinkFrameCount { 0 };
     unsigned m_wcLatenessCount { 0 };
+    // the video branch can go quiet with nothing failing anywhere: a one second watchdog says whether the
+    // pipeline is still PLAYING and the sink starved, or the element was paused out from under us.
+    void checkWCBridgeProgress();
+    std::unique_ptr<RunLoop::Timer> m_wcStallTimer;
+    unsigned m_wcStallLastPush { 0 };
+    MonotonicTime m_wcStallLastProgress;
+    bool m_wcStallLogged { false };
     bool m_wcGpuTextureRequested { false };
 #endif
 

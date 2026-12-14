@@ -860,7 +860,9 @@ void WCVideoLayer::paintToTextureMapper(WebCore::TextureMapper& textureMapper, c
             // D3D11_QUERY_EVENT answers a BOOL, not a UINT64: asking for eight bytes is E_INVALIDARG forever and
             // the credit sat at zero while the picture played perfectly, which is why this is spelled out.
             BOOL finished = FALSE;
-            if (impl.context->GetData(impl.copyQuery, &finished, sizeof(finished), 0) == S_OK) {
+            // same rule as the writer side: flags 0 blocks, and this runs on the paint thread, so a gpu that
+            // stops answering would stop the compositor with no log line at all.
+            if (impl.context->GetData(impl.copyQuery, &finished, sizeof(finished), D3D11_ASYNC_GETDATA_DONOTFLUSH) == S_OK) {
                 m_credit->store(impl.pendingCreditSequence, std::memory_order_relaxed);
                 impl.creditPending = false;
             }

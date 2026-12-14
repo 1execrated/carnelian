@@ -603,8 +603,16 @@ std::optional<UpdateInfo> WCScene::update(WCUpdateInfo&& update)
             layer->texmapLayer.setPosition(layerUpdate.position);
         if (layerUpdate.changes & WCLayerChange::AnchorPoint)
             layer->texmapLayer.setAnchorPoint(layerUpdate.anchorPoint);
-        if (layerUpdate.changes & WCLayerChange::Size)
+        if (layerUpdate.changes & WCLayerChange::Size) {
             layer->texmapLayer.setSize(layerUpdate.size);
+            // a video node paints nothing at size zero, and a page that re-parents the video buffer to a node whose
+            // size never arrives leaves a frozen picture with every counter healthy. whether the size arrives at all
+            // is the difference between a page bug and our own lost update, so the arrival is logged for exactly the
+            // layers that carry a buffer.
+            if (layer->contentBuffer)
+                sceneRepaintLog("video size %dx%d layer=%p id=%llu\n", layerUpdate.size.width(), layerUpdate.size.height(),
+                    static_cast<void*>(layer), layerUpdate.id.object().toUInt64());
+        }
         if (layerUpdate.changes & WCLayerChange::BoundsOrigin)
             layer->texmapLayer.setBoundsOrigin(layerUpdate.boundsOrigin);
         if (layerUpdate.changes & WCLayerChange::Preserves3D)
@@ -707,8 +715,9 @@ std::optional<UpdateInfo> WCScene::update(WCUpdateInfo&& update)
                     contentBuffer = WCContentBufferManager::singleton().releaseContentBufferIdentifier(m_webProcessIdentifier, identifier);
                 if (contentBuffer) {
                     if (FILE* file = fopen("M:/logs/scene-repaints.txt", "a")) {
-                        fprintf(file, "scene attach layer=%p id=%llu\n", static_cast<void*>(layer),
-                            contentBuffer->identifier().toUInt64());
+                        fprintf(file, "scene attach layer=%p id=%llu size=%dx%d\n", static_cast<void*>(layer),
+                            contentBuffer->identifier().toUInt64(),
+                            static_cast<int>(layer->texmapLayer.size().width()), static_cast<int>(layer->texmapLayer.size().height()));
                         fclose(file);
                     }
                     if (layer->contentBuffer)

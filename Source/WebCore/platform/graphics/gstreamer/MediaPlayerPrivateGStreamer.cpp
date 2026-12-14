@@ -175,6 +175,7 @@ static std::atomic<unsigned> s_loopWatchdogPushes { 0 };
 // watchdog thread, so a freeze line can say whether the pipeline was PLAYING or stuck in a transition: with both
 // instrumented threads idle, "no data arrived" and "waiting for a preroll that never comes" look identical.
 static std::atomic<int> s_loopWatchdogPipelineState { 0 };
+static const MonotonicTime s_loopWatchdogStart = MonotonicTime::now();
 static std::atomic<int> s_loopWatchdogPipelinePending { 0 };
 // a once a second tick from the main run loop. when a freeze leaves both instrumented threads at stage zero, the
 // question is whether the main thread is idle or blocked, and a counter that stops answering is the answer.
@@ -184,6 +185,10 @@ static std::atomic<unsigned> s_loopWatchdogMainHeartbeat { 0 };
 // took so long per frame that the queue collapsed to the rate it could answer.
 static std::atomic<uint64_t> s_loopWatchdogDispatchUs { 0 };
 static std::atomic<uint32_t> s_loopWatchdogDispatchCount { 0 };
+// the timestamp queries that time the copy used to be read with flags 0, which BLOCKS on the streaming thread.
+// the stage around them says whether a freeze is the slot loop or this read, so the fix can be shown working
+// rather than argued: 28 is inside the read, 29 is just after it.
+static std::atomic<int> s_gpuCopyQueryStall { 0 };
 
 struct LoopWatchdogStage {
     explicit LoopWatchdogStage(int stage) { s_loopWatchdogMainStage = stage; }
@@ -206,11 +211,12 @@ static void startLoopWatchdog()
             for (;;) {
                 sleep(1_s);
                 if (FILE* file = fopen("M:/logs/loop-watchdog.txt", "a")) {
-                    fprintf(file, "t=%.1f main=%d stream=%d pushes=%u pipeline=%d pending=%d mainhb=%u dispatch=%u dispatchUs=%llu\n",
+                    fprintf(file, "t=%.1f main=%d stream=%d pushes=%u pipeline=%d pending=%d mainhb=%u dispatch=%u dispatchUs=%llu qstage=%d\n",
                         (WTF::MonotonicTime::now() - start).seconds(),
                         s_loopWatchdogMainStage.load(), s_loopWatchdogStreamStage.load(),
                         s_loopWatchdogPushes.load(), s_loopWatchdogPipelineState.load(), s_loopWatchdogPipelinePending.load(), s_loopWatchdogMainHeartbeat.load(),
-                        s_loopWatchdogDispatchCount.load(), static_cast<unsigned long long>(s_loopWatchdogDispatchUs.load()));
+                        s_loopWatchdogDispatchCount.load(), static_cast<unsigned long long>(s_loopWatchdogDispatchUs.load()),
+                        s_gpuCopyQueryStall.load());
                     fclose(file);
                 }
             }
@@ -551,13 +557,23 @@ struct MediaPlayerPrivateGStreamer::WCVideoFrameBridge {
         if (timed) {
             UINT64 start = 0, stop = 0;
             D3D11_QUERY_DATA_TIMESTAMP_DISJOINT disjoint { };
-            if (SUCCEEDED(context->GetData(m_copyDisjointQuery, &disjoint, sizeof(disjoint), 0)) && disjoint.Disjoint == FALSE
-                && SUCCEEDED(context->GetData(m_copyStartQuery, &start, sizeof(start), 0))
-                && SUCCEEDED(context->GetData(m_copyStopQuery, &stop, sizeof(stop), 0)) && stop > start && disjoint.Frequency)
+            // GetData with flags 0 BLOCKS until the answer exists, and this runs on the streaming thread: a gpu that
+            // stops answering, which is what a stalled copy or a lost device looks like, then takes the frame path
+            // down with no error and no bus message. that is the freeze this handoff was blamed for. asking with
+            // D3D11_ASYNC_GETDATA_DONOTFLUSH turns "wait for the gpu" into "try again on a later frame".
+            // S_FALSE is a success code and means "no answer yet", so the checks are == S_OK and not SUCCEEDED.
+            // WEBKIT_QUERY_BLOCK puts the blocking read back, so the freeze this replaced can be reproduced on
+            // demand instead of waited for.
+            static const DWORD queryFlags = getenv("WEBKIT_QUERY_BLOCK") ? 0 : D3D11_ASYNC_GETDATA_DONOTFLUSH;
+            s_gpuCopyQueryStall = 28;
+            if (context->GetData(m_copyDisjointQuery, &disjoint, sizeof(disjoint), queryFlags) == S_OK && disjoint.Disjoint == FALSE
+                && context->GetData(m_copyStartQuery, &start, sizeof(start), queryFlags) == S_OK
+                && context->GetData(m_copyStopQuery, &stop, sizeof(stop), queryFlags) == S_OK && stop > start && disjoint.Frequency)
                 m_lastGpuCopyMs = 1000.0 * static_cast<double>(stop - start) / static_cast<double>(disjoint.Frequency);
             context->Begin(m_copyDisjointQuery);
             context->End(m_copyStartQuery);
         }
+        s_gpuCopyQueryStall = 29;
         s_loopWatchdogStreamStage = 24;
         auto copyStart = WTF::MonotonicTime::now();
         context->CopySubresourceRegion(slot.texture, 0, 0, 0, 0, source, subresource, nullptr);
@@ -2864,8 +2880,8 @@ void MediaPlayerPrivateGStreamer::handleMessage(GstMessage* message)
         // an owner, a domain and a code say nothing about which pad refused a buffer or why, and the
         // mediasource's push failures are exactly the case where the detail is the answer. the page state
         // goes on the same line so a log can be read against what the element was showing.
-        mpStage2Log("bus ERROR %s (domain=%s code=%d) from %s | debug: %s | ready=%d net=%d pos=%.2f\n",
-            err->message, g_quark_to_string(err->domain), err->code, GST_OBJECT_NAME(GST_MESSAGE_SRC(message)),
+        mpStage2Log("bus ERROR at %.3f s %s (domain=%s code=%d) from %s | debug: %s | ready=%d net=%d pos=%.2f\n",
+            (WTF::MonotonicTime::now() - s_loopWatchdogStart).seconds(), err->message, g_quark_to_string(err->domain), err->code, GST_OBJECT_NAME(GST_MESSAGE_SRC(message)),
             errorDebug ? errorDebug : "none", static_cast<int>(m_readyState), static_cast<int>(m_networkState),
             m_cachedPosition.toDouble());
 
@@ -5342,6 +5358,12 @@ void MediaPlayerPrivateGStreamer::checkWCBridgeProgress()
         return;
     }
     if (now - m_wcStallLastProgress < 2_s || !m_wcFrameBridge)
+        return;
+    // a player that is being rebuilt has no pipeline and no position, and the old bridge's push count stops while the
+    // new one starts. that is not a stall: on a twenty minute watch run both "stalls" in the log read
+    // pipeline=VOID_PENDING pending=VOID_PENDING sink=VOID_PENDING position=0.00 at the exact moments the page
+    // rebuilt the player, so a gate counting stall lines counted page behaviour as our failure.
+    if (!pipeline() || GST_STATE(pipeline()) == GST_STATE_VOID_PENDING)
         return;
     // the logged flag gates the line, never the repair: gating both meant a stall the first attempt could not
     // fix was logged once and then ignored forever, so the escalation below could never run.

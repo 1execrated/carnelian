@@ -651,6 +651,13 @@ void MediaPlayer::setPlayerPrivate(RefPtr<MediaPlayerPrivateInterface>&& playerP
     // lock; m_initializingMediaEngine tracks that window.
     ASSERT(isMainThread());
     ASSERT(m_initializingMediaEngine);
+    // the engine that failed is the only thing that knows why, and it is replaced the moment the failure is
+    // reported: a truncated stream gave up during source selection, the sink explained itself a message later,
+    // and the explanation went with the private player. keep the last sentence before letting it go.
+    if (m_private) {
+        if (auto message = m_private->errorMessage(); !message.isEmpty())
+            m_lastErrorMessage = WTF::move(message);
+    }
     m_private = WTF::move(playerPrivate);
 }
 

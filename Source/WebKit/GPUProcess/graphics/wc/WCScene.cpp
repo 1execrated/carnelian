@@ -302,6 +302,18 @@ static unsigned s_repaintThrottled = 0;
 
 void WCScene::scheduleRepaint()
 {
+    // the scene can be asked to repaint a hundred times and paint none of them, and the guard that drops them is
+    // the whole answer: no frame state, the tick parked, or the queue. count the asks and print the state.
+    static unsigned s_scheduleCalls = 0;
+    ++s_scheduleCalls;
+    if (s_scheduleCalls <= 10 || !(s_scheduleCalls % 60)) {
+        if (FILE* file = fopen("M:/logs/scene-repaints.txt", "a")) {
+            fprintf(file, "schedule n=%u hasFrameState=%d tickTest=%d tickRunning=%d pending=%d\n",
+                s_scheduleCalls, m_hasFrameState ? 1 : 0, m_presentTickTest ? 1 : 0,
+                m_presentTickRunning.load() ? 1 : 0, m_presentPending.load() ? 1 : 0);
+            fclose(file);
+        }
+    }
     if (!m_hasFrameState)
         return;
     if (m_presentTickTest) {

@@ -636,6 +636,13 @@ void WCVideoLayer::destroySyntheticSource()
 void WCVideoLayer::setExternalTexture(uint64_t sharedHandle, const WebCore::IntSize& size, uint32_t sequence)
 {
     auto& impl = *m_impl;
+    // a frame arriving here is what damages the scene, so the count on this line and the repaint count in the ui
+    // process say whether the damage is being produced or being thrown away.
+    static unsigned s_externalArrivals = 0;
+    if (!(++s_externalArrivals % 60)) {
+        externalSourceLog("setExternal n=%u seq=%u handle=%llu\n", s_externalArrivals, sequence,
+            static_cast<unsigned long long>(sharedHandle));
+    }
     if (auto* layerClient = client())
         layerClient->setPlatformLayerNeedsDisplay();
     if (!impl.externalMode) {

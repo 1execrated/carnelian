@@ -86,6 +86,14 @@ void WCVideoLayerProxy::updateVideoFrame(uint64_t sharedHandle, const WebCore::I
     // what the compositor says it has copied. if the second number never moves, nothing may be built on it.
     static unsigned announcements = 0;
     ++announcements;
+    // the count that separates the two halves: this line says how many frames left the web process, and
+    // setExternal in the gpu process says how many arrived. anything between them is the message.
+    if (announcements <= 10 || !(announcements % 60)) {
+        if (FILE* file = fopen("M:/logs/scene-ack.txt", "a")) {
+            fprintf(file, "web announce n=%u seq=%u\n", announcements, sequence);
+            fclose(file);
+        }
+    }
     if (!(announcements % 120)) {
         if (FILE* file = fopen("M:/logs/wc-video-layer.txt", "a")) {
             fprintf(file, "credit announced=%u credit=%u\n", sequence, paintedCredit());

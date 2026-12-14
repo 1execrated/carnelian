@@ -85,6 +85,17 @@ void DrawingAreaProxyWC::sizeDidChange()
 
 void DrawingAreaProxyWC::update(uint64_t backingStoreStateID, UpdateInfo&& updateInfo)
 {
+    // the web process paints one frame and then waits for this answer before it paints the next one, so a stall
+    // where the page is alive and nothing paints is either this function never being called or the answer never
+    // arriving. the count here and the count in the web process say which.
+    static unsigned s_updatesReceived = 0;
+    if (++s_updatesReceived <= 20 || !(s_updatesReceived % 30)) {
+        if (FILE* file = fopen("M:/logs/scene-ack.txt", "a")) {
+            fprintf(file, "ui update recv=%u stateID=%llu current=%llu\n", s_updatesReceived,
+                static_cast<unsigned long long>(backingStoreStateID), static_cast<unsigned long long>(m_currentBackingStoreStateID));
+            fclose(file);
+        }
+    }
     if (backingStoreStateID == m_currentBackingStoreStateID)
         incorporateUpdate(WTF::move(updateInfo));
     send(Messages::DrawingArea::DisplayDidRefresh(MonotonicTime::now()));

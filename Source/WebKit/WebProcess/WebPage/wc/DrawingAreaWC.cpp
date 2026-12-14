@@ -210,7 +210,7 @@ void DrawingAreaWC::triggerRenderingUpdate()
     // the last one. a stall where the page is alive but nothing paints is exactly this flag never clearing.
     static unsigned s_triggerCalls = 0;
     ++s_triggerCalls;
-    if (!(s_triggerCalls % 30)) {
+    if (s_triggerCalls <= 20 || !(s_triggerCalls % 30)) {
         if (FILE* file = fopen("M:/logs/scene-repaints.txt", "a")) {
             fprintf(file, "trigger %u suspended=%d waitDidUpdate=%d deferred=%d\n", s_triggerCalls,
                 m_isRenderingSuspended ? 1 : 0, m_waitDidUpdate ? 1 : 0, m_hasDeferredRenderingUpdate ? 1 : 0);
@@ -308,6 +308,14 @@ void DrawingAreaWC::sendUpdateAC()
                         return;
                     if (updateInfo && stateID == m_backingStoreStateID) {
                         ASSERT(willCallDisplayDidRefresh);
+                        static unsigned s_updatesSent = 0;
+                        if (++s_updatesSent <= 20 || !(s_updatesSent % 30)) {
+                            if (FILE* file = fopen("M:/logs/scene-ack.txt", "a")) {
+                                fprintf(file, "web update sent=%u stateID=%llu\n", s_updatesSent,
+                                    static_cast<unsigned long long>(m_backingStoreStateID));
+                                fclose(file);
+                            }
+                        }
                         send(Messages::DrawingAreaProxy::Update(m_backingStoreStateID, WTF::move(*updateInfo)));
                         return;
                     }

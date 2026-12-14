@@ -83,12 +83,33 @@ void WebProcessPool::platformInitialize(NeedsGlobalStaticInitialization)
         }
         return processIDs;
     }, [this]() {
-        // the acting half of the budget: a browser that is over it asks every web process to drop what it can
-        // rebuild. the gpu process is deliberately not asked, because what it holds is the frames on screen
-        // and releasing those is a dropped frame, not a saved megabyte.
+        // the acting half of the budget, in the order the roadmap wrote down: background processes first, and never
+        // the page a person is looking at. the gpu process is not asked either, because what it holds is the frames
+        // on screen and releasing those is a dropped frame rather than a saved megabyte.
+        //
+        // this used to ask every web process, which is the one thing the policy forbids. the distinction inside the
+        // web process (visible page takes the conservative release) cannot help when the release itself is what
+        // evicts the decoded frames a playing page is about to show.
+        unsigned tapped = 0;
+        unsigned skippedVisible = 0;
         for (auto& process : m_processes) {
-            if (process->state() == AuxiliaryProcessProxy::State::Running)
-                process->releaseMemory([] { });
+            if (process->state() != AuxiliaryProcessProxy::State::Running)
+                continue;
+            if (process->visiblePageCount()) {
+                skippedVisible++;
+                continue;
+            }
+            process->releaseMemory([] { });
+            tapped++;
+        }
+        // the decision goes in the same file as every other ui side failure, so a gate can read whether the ladder
+        // ran or whether the browser chose to do nothing and said so.
+        if (FILE* file = fopen("M:/logs/ui-errors.txt", "a")) {
+            SYSTEMTIME now;
+            GetLocalTime(&now);
+            fprintf(file, "%02u:%02u:%02u.%03u memory policy: tapped=%u skippedVisible=%u\n",
+                now.wHour, now.wMinute, now.wSecond, now.wMilliseconds, tapped, skippedVisible);
+            fclose(file);
         }
     });
 

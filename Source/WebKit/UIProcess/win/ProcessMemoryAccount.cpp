@@ -27,6 +27,8 @@
 #include <cstdlib>
 #include <windows.h>
 #include <psapi.h>
+#include <tlhelp32.h>
+#include <wchar.h>
 #include <wtf/Lock.h>
 #include <wtf/MainThread.h>
 #include <wtf/Threading.h>
@@ -88,6 +90,60 @@ size_t queryPrivateWorkingSet(HANDLE process)
         address = next;
     }
     return privateBytes;
+}
+
+static std::optional<ProcessMemory> memoryForProcess(ProcessID);
+
+// the ceiling is a number for the whole browser a person is running, not for one process pool. two windows are two
+// pools, each with its own sampler, and each one saw only its own ~600 mb and reported under budget while the pair
+// summed 1042 mb and climbing. so the total that the flag and the policy read is counted across every webkit process
+// on the machine, and the pool's own list is kept for the part the pool can actually ask to release.
+static bool isBrowserImage(ProcessID processID)
+{
+    HANDLE handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(processID));
+    if (!handle)
+        return false;
+    wchar_t path[MAX_PATH];
+    DWORD size = MAX_PATH;
+    bool matched = false;
+    if (QueryFullProcessImageNameW(handle, 0, path, &size) && size) {
+        const wchar_t* base = wcsrchr(path, L'\\');
+        base = base ? base + 1 : path;
+        matched = !_wcsnicmp(base, L"WebKit", 6) || !_wcsnicmp(base, L"MiniBrowser", 11);
+    }
+    CloseHandle(handle);
+    return matched;
+}
+
+struct SystemTotals {
+    size_t privateWorkingSet { 0 };
+    unsigned processes { 0 };
+    unsigned browsers { 0 };
+};
+
+static SystemTotals systemWideBrowserMemory()
+{
+    SystemTotals totals;
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snapshot == INVALID_HANDLE_VALUE)
+        return totals;
+    PROCESSENTRY32W entry { };
+    entry.dwSize = sizeof(entry);
+    if (Process32FirstW(snapshot, &entry)) {
+        do {
+            if (entry.th32ProcessID == 0)
+                continue;
+            if (!isBrowserImage(entry.th32ProcessID))
+                continue;
+            totals.browsers++;
+            if (auto memory = memoryForProcess(entry.th32ProcessID)) {
+                totals.privateWorkingSet += memory->privateWorkingSet;
+                totals.processes++;
+            }
+        } while (Process32NextW(snapshot, &entry));
+    }
+    CloseHandle(snapshot);
+    return totals;
 }
 
 std::optional<ProcessMemory> memoryForProcess(ProcessID processID)
@@ -208,8 +264,15 @@ public:
             addProcessMemory(processID);
 
         // the 1 gb ceiling is summed private working set: total working set counts every process's shared
-        // pages again and reads a browser holding 640 mb of its own as over budget.
-        bool overCeiling = m_ceilingBytes && totalPrivateWorkingSet > m_ceilingBytes;
+        // pages again and reads a browser holding 640 mb of its own as over budget. and it is summed across every
+        // browser on the machine, because that is the number the objective names and the number a person lives with:
+        // two windows are two pools, each blind to the other, and the pair read 1042 mb while both reported under.
+        // the system total already contains this pool, including this process, so it is the session number and the
+        // pool's own total is kept beside it. adding the two counted every one of this pool's processes twice: the
+        // first version read 1590 mb where memtool read 925.
+        auto systemTotals = systemWideBrowserMemory();
+        size_t sessionPrivateWorkingSet = systemTotals.privateWorkingSet;
+        bool overCeiling = m_ceilingBytes && sessionPrivateWorkingSet > m_ceilingBytes;
 
         // the policy, which is the half this file did not have. one sample over the ceiling is noise, two in
         // a row is a browser that will not come back under it by itself. frees are not free either, so a
@@ -241,9 +304,10 @@ public:
         }
 
         if (file) {
-            fprintf(file, "t=%.0f total_ws=%zu privWS=%zu commit=%zu procs=%u failed=%u over=%d streak=%u handler=%d ceiling_mb=%zu released=%d detail=[%s]\n",
+            fprintf(file, "t=%.0f total_ws=%zu privWS=%zu session_privWS=%zu others=%u others_procs=%u commit=%zu procs=%u failed=%u over=%d streak=%u handler=%d ceiling_mb=%zu released=%d detail=[%s]\n",
                 MonotonicTime::now().secondsSinceEpoch().milliseconds() / 1000.0,
                 totalWorkingSet / (1024 * 1024), totalPrivateWorkingSet / (1024 * 1024),
+                sessionPrivateWorkingSet / (1024 * 1024), systemTotals.browsers, systemTotals.processes,
                 totalCommit / (1024 * 1024), processCount, failureCount, overCeiling ? 1 : 0,
                 static_cast<unsigned>(recentOverCount), m_pressureHandler ? 1 : 0, m_ceilingBytes / (1024 * 1024),
                 released ? 1 : 0,

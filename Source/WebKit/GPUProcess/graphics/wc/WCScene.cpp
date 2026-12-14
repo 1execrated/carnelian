@@ -143,7 +143,7 @@ public:
         : scene(scene) { }
     ~Layer()
     {
-        if (contentBuffer)
+        if (contentBuffer && contentBuffer->client() == this)
             contentBuffer->setClient(nullptr);
         if (hostIdentifier)
             WCRemoteFrameHostLayerManager::singleton().releaseRemoteFrameHostLayer(*hostIdentifier);

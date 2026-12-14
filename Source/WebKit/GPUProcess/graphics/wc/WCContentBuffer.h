@@ -67,6 +67,11 @@ public:
         m_platformLayer->setClient(nullptr);
     }
 
+    // who currently owns the door. a layer that is going away may only clear it if it still holds it: the watch
+    // page attaches the same buffer to a new layer while the old one is being torn down, and an unconditional
+    // clear in the old layer's destructor takes the client away from the live layer.
+    Client* client() const { return m_client; }
+
     void setClient(Client* client)
     {
         m_client = client;

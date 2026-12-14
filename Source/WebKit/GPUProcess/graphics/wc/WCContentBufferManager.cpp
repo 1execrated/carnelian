@@ -51,9 +51,13 @@ public:
         });
         WCContentBuffer* buffer = contentBufferAddResult.iterator->value.get();
         auto identifier = buffer->identifier();
-        auto identifierAddResult = m_validIdentifiers.add(identifier, buffer);
-        if (!identifierAddResult.isNewEntry)
-            return std::nullopt;
+        // this used to answer nothing when the identifier was already valid, which happens whenever the web
+        // process asks again before the scene has released it. the caller then sent a layer update with no
+        // platform layer identifier at all, and the scene treats that as "this layer has no platform layer" and
+        // detaches it -- permanently, because the detach clears the buffer's client and nothing ever asks the
+        // scene to repaint that layer again. measured 2026.12.13 on the watch page: five paints, then silence
+        // while 1560 frames arrived. it is the same buffer and the same identifier, so answer with it.
+        m_validIdentifiers.add(identifier, buffer);
         return identifier;
     }
 

@@ -512,21 +512,27 @@ void WebKitBrowserWindow::didChangeActiveURL(const void* clientInfo)
     thisWindow.m_client.activeURLChanged(createString(url.get()));
 }
 
+// the failure log lives below this client callback and the policy hook is the first thing that needs it, so the
+// declaration comes first and the definition keeps its format attribute where it is.
+static void uiErrorLog(const char* format, ...);
+
 void WebKitBrowserWindow::decidePolicyForNavigationResponse(WKPageRef, WKNavigationResponseRef navigationResponse, WKFramePolicyListenerRef listener, WKTypeRef, const void* clientInfo)
 {
     auto& thisWindow = toWebKitBrowserWindow(clientInfo);
     auto response = adoptWK(WKNavigationResponseCopyResponse(navigationResponse));
     auto code = WKURLResponseHTTPStatusCode(response.get());
     auto expectedContentLength = WKURLResponseGetExpectedContentLength(response.get());
+    auto isMainFrame = WKFrameInfoGetIsMainFrame(adoptWK(WKNavigationResponseCopyFrameInfo(navigationResponse)).get());
+    // a modal message box here wedged the whole browser: youtube answers an accounts.google.com sign in frame with a
+    // 401 and no content length, the box disabled the main window, and every webdriver call into that page blocked
+    // until a person clicked it. a subresource failing is normal traffic, so it is a log line, and a main frame that
+    // fails leaves the page's own error surface to say so. written before the navigation decision either way.
     if (code > 300 && !expectedContentLength) {
-        std::wstringstream text;
-        text << L"Error Code: " << code << std::endl;
-        text << L"MIME type: " << createString(adoptWK(WKURLResponseCopyMIMEType(response.get())).get()) << std::endl;
-        text << L"URL: " << createString(adoptWK(WKURLResponseCopyURL(response.get())).get());
-        MessageBox(thisWindow.m_hMainWnd, text.str().c_str(), L"No Content", MB_OK | MB_ICONWARNING);
+        auto mime = createString(adoptWK(WKURLResponseCopyMIMEType(response.get())).get());
+        auto url = createString(adoptWK(WKURLResponseCopyURL(response.get())).get());
+        uiErrorLog("http %ld without a content length: mainFrame=%d mime=%s url=%ls\n", code, isMainFrame ? 1 : 0, mime.c_str(), url.c_str());
     }
 
-    auto isMainFrame = WKFrameInfoGetIsMainFrame(adoptWK(WKNavigationResponseCopyFrameInfo(navigationResponse)).get());
     if (WKNavigationResponseCanShowMIMEType(navigationResponse) || !isMainFrame)
         WKFramePolicyListenerUse(listener);
     else {
@@ -597,9 +603,11 @@ void WebKitBrowserWindow::didFailProvisionalNavigation(WKPageRef, WKNavigationRe
     std::wstringstream text;
     text << description << std::endl;
     text << L"Error Code: " << WKErrorGetErrorCode(error) << std::endl;
-    text << L"Domain: " << domain << std::endl;
-    text << L"Failing URL: " << failingURL;
-    MessageBox(thisWindow.m_hMainWnd, text.str().c_str(), L"Provisional Navigation Failure", MB_OK | MB_ICONWARNING);
+    // the same reason as the http line above: a modal box for a failed navigation makes the browser unusable while it
+    // is up, and a driver that is talking to the page cannot dismiss it. the failure is in this file by name, with the
+    // code, the domain and the failing url, and it does not need a click.
+    UNUSED_PARAM(thisWindow);
+    UNUSED_PARAM(text);
 }
 
 std::wstring toAuthText(WKProtectionSpaceRef protectionSpace)

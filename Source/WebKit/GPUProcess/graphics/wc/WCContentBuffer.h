@@ -50,10 +50,20 @@ public:
         , m_platformLayer(platformLayer)
     {
         m_platformLayer->setClient(this);
+        if (FILE* file = fopen("M:/logs/scene-repaints.txt", "a")) {
+            fprintf(file, "buffer ctor buffer=%p platformLayer=%p id=%llu\n", static_cast<void*>(this),
+                static_cast<void*>(m_platformLayer), identifier().toUInt64());
+            fclose(file);
+        }
     }
 
     ~WCContentBuffer()
     {
+        if (FILE* file = fopen("M:/logs/scene-repaints.txt", "a")) {
+            fprintf(file, "buffer dtor buffer=%p platformLayer=%p id=%llu\n", static_cast<void*>(this),
+                static_cast<void*>(m_platformLayer), identifier().toUInt64());
+            fclose(file);
+        }
         m_platformLayer->setClient(nullptr);
     }
 

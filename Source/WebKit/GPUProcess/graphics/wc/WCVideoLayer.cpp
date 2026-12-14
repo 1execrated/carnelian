@@ -640,8 +640,8 @@ void WCVideoLayer::setExternalTexture(uint64_t sharedHandle, const WebCore::IntS
     // process say whether the damage is being produced or being thrown away.
     static unsigned s_externalArrivals = 0;
     if (!(++s_externalArrivals % 60)) {
-        externalSourceLog("setExternal n=%u seq=%u handle=%llu\n", s_externalArrivals, sequence,
-            static_cast<unsigned long long>(sharedHandle));
+        externalSourceLog("setExternal n=%u seq=%u handle=%llu client=%p\n", s_externalArrivals, sequence,
+            static_cast<unsigned long long>(sharedHandle), static_cast<void*>(client()));
     }
     if (auto* layerClient = client())
         layerClient->setPlatformLayerNeedsDisplay();

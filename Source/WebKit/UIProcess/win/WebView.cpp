@@ -937,6 +937,17 @@ void WebView::windowReceivedMessage(HWND, UINT message, WPARAM wParam, LPARAM)
     case WM_SHOWWINDOW:
         setIsVisible(wParam && IsWindowVisible(static_cast<HWND>(m_topLevelParentWindow)));
         break;
+    case WM_WINDOWPOSCHANGED: {
+        // a window created already visible does not send a usable WM_SHOWWINDOW - the one it sends carries lParam != 0,
+        // which the case above ignores - and the first WM_SIZE arrives before the top level window exists as visible.
+        // without this the view believes it is hidden for its whole life, the page follows it, and the memory ladder
+        // cannot tell a foreground page from a background one. window position changes cover show, hide, minimise and
+        // restore, which is the whole of what visibility means here. measured: this is the only message that ever set
+        // a foreground window visible in a two window run.
+        HWND topLevel = static_cast<HWND>(m_topLevelParentWindow);
+        setIsVisible(topLevel && IsWindowVisible(topLevel) && !IsIconic(topLevel));
+        break;
+    }
     case WM_SETTINGCHANGE:
         break;
     }

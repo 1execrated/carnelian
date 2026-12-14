@@ -25,6 +25,7 @@
  */
 
 #include "config.h"
+#include "WebPageProxy.h"
 #include "WebProcessPool.h"
 #include "ProcessMemoryAccount.h"
 
@@ -100,10 +101,21 @@ void WebProcessPool::platformInitialize(NeedsGlobalStaticInitialization)
                 continue;
             // the diagnostic column: the pid and what the proxy says about its pages, so a run can tell "the ladder
             // chose not to tap" from "the page was never marked visible in the first place".
-            int written = snprintf(detail + used, sizeof(detail) - used, " %d:v%u", (int)process->coreProcessIdentifier().toUInt64(), process->visiblePageCount());
+            unsigned pageVisible = 0;
+            unsigned pageCount = 0;
+            for (Ref page : process->pages()) {
+                pageCount++;
+                if (page->isViewVisible())
+                    pageVisible++;
+            }
+            int written = snprintf(detail + used, sizeof(detail) - used, " %d:v%u/p%u/%u", (int)process->coreProcessIdentifier().toUInt64(), process->visiblePageCount(), pageVisible, pageCount);
             if (written > 0 && used + (size_t)written < sizeof(detail))
                 used += (size_t)written;
-            if (process->visiblePageCount()) {
+            // the decision comes from the pages themselves, not from the process-wide counter. measured: a page in the
+            // foreground reported isViewVisible() == 1 while WebProcessProxy::visiblePageCount() still read 0, because
+            // that counter is a token taken when the activity state *transitions* and a page can become visible while
+            // the process is not yet attached. asking the page cannot disagree with the page.
+            if (pageVisible) {
                 skippedVisible++;
                 continue;
             }

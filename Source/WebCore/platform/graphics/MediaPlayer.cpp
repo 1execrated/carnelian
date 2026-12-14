@@ -1587,8 +1587,13 @@ void MediaPlayer::setPrivateBrowsingMode(bool privateBrowsingMode)
 void MediaPlayer::networkStateChanged()
 {
     RefPtr playerPrivate = m_private;
-    if (playerPrivate->networkState() >= MediaPlayer::NetworkState::FormatError)
-        m_lastErrorMessage = playerPrivate->errorMessage();
+    // an engine that fails without words must not erase one that failed with them. a truncated stream swapped
+    // engines before the element gave up, the second engine's empty string replaced the sink's sentence, and the
+    // page read "Unsupported source type" for a reason the log already knew.
+    if (playerPrivate->networkState() >= MediaPlayer::NetworkState::FormatError) {
+        if (auto message = playerPrivate->errorMessage(); !message.isEmpty())
+            m_lastErrorMessage = WTF::move(message);
+    }
     Ref client = this->client();
     // If more than one media engine is installed and this one failed before finding metadata,
     // let the next engine try. Trigger this engine-fallback only for FormatError or DecodeError

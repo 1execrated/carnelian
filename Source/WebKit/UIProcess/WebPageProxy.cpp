@@ -3884,8 +3884,12 @@ void WebPageProxy::updateActivityState(OptionSet<ActivityState> flagsToUpdate)
         bool isNowVisible = pageClient->isMainViewVisible();
         if (isNowVisible)
             internals().activityState.add(ActivityState::IsVisible);
-        if (wasVisible != isNowVisible)
+        if (wasVisible != isNowVisible) {
             WEBPAGEPROXY_RELEASE_LOG(ViewState, "updateActivityState: view visibility state changed %d -> %d", wasVisible, isNowVisible);
+            // the suspension only takes a page that has been out of sight for a while, so a window that is merely
+            // being rearranged, or a page that is still settling after it opened, is never the one that pays.
+            m_invisibleSince = isNowVisible ? MonotonicTime { } : MonotonicTime::now();
+        }
     }
     if (flagsToUpdate & ActivityState::IsVisibleOrOccluded && pageClient->isViewVisibleOrOccluded())
         internals().activityState.add(ActivityState::IsVisibleOrOccluded);
@@ -3905,17 +3909,10 @@ void WebPageProxy::updateActivityState(OptionSet<ActivityState> flagsToUpdate)
     if (flagsToUpdate & ActivityState::IsCapturingMedia && internals().mediaState.containsAny(MediaProducer::ActiveCaptureMask))
         internals().activityState.add(ActivityState::IsCapturingMedia);
 
-    // the visible page token has to follow the state, not only the transition. dispatchActivityStateChange() takes it
-    // when `changed & IsVisible`, but updateActivityState() is also called directly - notably from
-    // finishAttachingToWebProcess(), which runs before any dispatch has ever happened - and that sets IsVisible
-    // without a token, after which no transition remains to take one. measured on the windows port: every page
-    // reported itself visible through the page client while WebProcessProxy::visiblePageCount() read 0 for its whole
-    // life, and the memory ladder could therefore not tell a foreground page from a background one.
-    if (internals().activityState.contains(ActivityState::IsVisible)) {
-        if (!internals().visiblePageToken)
-            internals().visiblePageToken = protect(legacyMainFrameProcess())->visiblePageToken();
-    } else if (internals().visiblePageToken)
-        internals().visiblePageToken = nullptr;
+    // the visible page token is deliberately not taken here. it used to be, to make WebProcessProxy::visiblePageCount()
+    // agree with the activity state, and that line crashed the browser on startup the first time it was ever compiled
+    // (legacyMainFrameProcess() can be an empty Ref while no process is attached); it is also no longer needed, because
+    // the memory ladder asks each page isViewVisible() instead of trusting the counter.
 }
 
 void WebPageProxy::updateActivityState()
@@ -3945,6 +3942,16 @@ void WebPageProxy::activityStateDidChange(OptionSet<ActivityState> mayHaveChange
                 WEBPAGEPROXY_RELEASE_LOG_WITH_THIS(ViewState, protectedThis, "activityStateDidChange: view is becoming visible after a crash, attempt a reload");
                 protectedThis->tryReloadAfterProcessTermination();
             }
+        });
+    }
+
+    // the other half of the suspension: the notice is only a placeholder, so the page comes back the moment its window
+    // is on screen again. dispatched rather than called here, for the same reason as the reload above - the activity
+    // state is still being assembled, and a navigation must not start in the middle of it.
+    if ((internals().potentiallyChangedActivityStateFlags.contains(ActivityState::IsVisible)) && m_isSuspendedForMemoryPressure && pageClient->isMainViewVisible()) {
+        RunLoop::mainSingleton().dispatch([weakThis = WeakPtr { *this }] {
+            if (RefPtr protectedThis = weakThis.get())
+                protectedThis->resumeFromMemoryPressure();
         });
     }
 
@@ -16104,6 +16111,80 @@ void WebPageProxy::tryReloadAfterProcessTermination()
         WEBPAGEPROXY_RELEASE_LOG(Process, "tryReloadAfterProcessTermination: process crashed and the client did not handle it, reloading the page");
         reload(ReloadOption::ExpiredOnly);
     }
+}
+
+// the notice a suspended page shows. it is deliberately plain text with no subresources, because the point of the
+// suspension is that this document costs nothing while it is on screen.
+static String memoryPressureNoticeHTML(const String& url)
+{
+    auto escaped = url.isolatedCopy();
+    escaped = makeStringByReplacingAll(escaped, "&"_s, "&amp;"_s);
+    escaped = makeStringByReplacingAll(escaped, "<"_s, "&lt;"_s);
+    StringBuilder html;
+    html.append("<!doctype html><meta charset=utf-8><title>Suspended to save memory</title>"_s);
+    html.append("<body style=\"font:15px system-ui;margin:0;display:flex;align-items:center;justify-content:center;height:100vh;background:#f5f5f5;color:#333\">"_s);
+    html.append("<div style=\"text-align:center;max-width:36em;padding:2em\">"_s);
+    html.append("<p style=\"font-size:1.5em;margin:0 0 .5em\">This tab was suspended to save memory.</p>"_s);
+    html.append("<p style=\"margin:0;color:#666\">It was showing<br><b style=\"color:#333;word-break:break-all\">"_s);
+    html.append(escaped);
+    html.append("</b></p><p style=\"margin:1em 0 0;color:#666\">Switch back to this window and it reloads; anything it was playing has stopped.</p>"_s);
+    html.append("</div>"_s);
+    return html.toString();
+}
+
+WebPageProxy::MemorySuspensionResult WebPageProxy::suspendForMemoryPressure()
+{
+    if (m_isSuspendedForMemoryPressure)
+        return MemorySuspensionResult::AlreadySuspended;
+    if (m_isClosed || !m_mainFrame)
+        return MemorySuspensionResult::NoMainFrame;
+    // the page a person is looking at is never the one to give up: the ladder keeps it out of the release and this
+    // keeps it out of the suspension.
+    if (isViewVisible())
+        return MemorySuspensionResult::Visible;
+    // a background page that is making noise is a person listening to it, so it gets a longer grace - a minute out of
+    // sight instead of twenty seconds - rather than an exemption. the ceiling is the product requirement and comes
+    // first, but not in the first seconds of a stream someone just put in the background.
+    //
+    // no timestamp at all means the page has never been seen visible, which is not a reason to spare it; a recent
+    // timestamp is, because that page may be a window the person is putting back on screen.
+    Seconds grace(isPlayingAudio() ? 60.0 : 20.0);
+    if (m_invisibleSince && MonotonicTime::now() - m_invisibleSince < grace)
+        return MemorySuspensionResult::RecentlyInvisible;
+    // a page that is still loading is not left out: measured on a live twitch page, isLoading() reads true for as long as
+    // the page is open, because the site never stops fetching, and that check alone kept the suspension from ever
+    // running. what matters is a pending navigation, which would be replaced mid flight.
+    if (internals().pageLoadState.pendingAPIRequestURL().isValid())
+        return MemorySuspensionResult::PendingNavigation;
+    URL url = pageLoadState().url();
+    if (!url.isValid() || url.isEmpty() || url.protocolIsAbout() || url.protocolIsData() || url.protocolIsBlob())
+        return MemorySuspensionResult::NotNavigable;
+
+    m_suspendedURL = url;
+    m_isSuspendedForMemoryPressure = true;
+    WEBPAGEPROXY_RELEASE_LOG(Process, "suspendForMemoryPressure: replaced the document of %s with the suspension notice", url.string().utf8().data());
+
+    // the notice is a substitute-data navigation: it replaces the document outright and carries the suspended url as
+    // its base, so the address bar still says what the page was. measured twice before this: loadAlternateHTML rides the
+    // provisional-failure path and a live page with a failing subresource makes it return early without loading
+    // anything, and a file:// navigation from an https page is refused by policy - in both cases the counter said
+    // suspended=1 while the document, its heap and the window title stayed exactly as they were.
+    CString notice = memoryPressureNoticeHTML(url.string()).utf8();
+    auto bytes = WebCore::SharedBuffer::create(std::span<const uint8_t> { reinterpret_cast<const uint8_t*>(notice.data()), notice.length() });
+    loadData(WTF::move(bytes), "text/html"_s, "UTF-8"_s, url.string());
+    return MemorySuspensionResult::Suspended;
+}
+
+void WebPageProxy::resumeFromMemoryPressure()
+{
+    if (!m_isSuspendedForMemoryPressure)
+        return;
+    m_isSuspendedForMemoryPressure = false;
+    URL url = std::exchange(m_suspendedURL, { });
+    if (url.isEmpty())
+        return;
+    WEBPAGEPROXY_RELEASE_LOG(Process, "resumeFromMemoryPressure: reloading %s", url.string().utf8().data());
+    loadRequest(ResourceRequest { WTF::move(url) });
 }
 
 void WebPageProxy::resetRecentCrashCountSoon()

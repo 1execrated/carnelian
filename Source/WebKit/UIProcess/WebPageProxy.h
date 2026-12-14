@@ -2288,6 +2288,16 @@ public:
     NODELETE bool hasMediaStreaming() const;
     NODELETE bool hasProtectedMedia() const;
 
+    // the ceiling's last resort. measured on this port: asking a background web process to release memory returns about
+    // 8 mb, because a live document keeps its heap and its decoded resources by design. the only thing that returns
+    // hundreds of megabytes is the document itself, so a page nobody is looking at trades its content for a notice and
+    // reloads when its window comes back.
+    // the result is a value rather than a bool so the ladder can say in its log why a page was left alone.
+    enum class MemorySuspensionResult : uint8_t { Suspended, AlreadySuspended, NoMainFrame, Visible, RecentlyInvisible, PendingNavigation, NotNavigable };
+    MemorySuspensionResult suspendForMemoryPressure();
+    void resumeFromMemoryPressure();
+    bool isSuspendedForMemoryPressure() const { return m_isSuspendedForMemoryPressure; }
+
     void isPlayingMediaDidChange(WebCore::MediaProducerMediaStateFlags);
     void updateReportedMediaCaptureState();
     void setIsPromptingForGetDisplayMedia(WebCore::MediaProducerMediaStateFlags);
@@ -4659,6 +4669,15 @@ private:
     HashSet<CheckedRef<WebProcessProxy>> m_unresponsiveProcesses;
 
     HashMap<WebCore::FrameIdentifier, RefPtr<PendingPostMessages>> m_pendingPostMessages;
+
+    // appended at the end of the class on purpose. the build's dependency tracking on this box has been caught not
+    // rebuilding a translation unit after a header change, and a member inserted in the middle of this class moves every
+    // member after it, so a stale translation unit reads the wrong offsets and crashes. appended members keep every
+    // existing offset, and the only thing that changes size is the class itself, allocated in one place that is always
+    // rebuilt.
+    bool m_isSuspendedForMemoryPressure { false };
+    URL m_suspendedURL;
+    MonotonicTime m_invisibleSince;
 
 } DERIVED_CLASS_SWIFT_SHARED_REFERENCE(refWebPageProxy, derefWebPageProxy);
 

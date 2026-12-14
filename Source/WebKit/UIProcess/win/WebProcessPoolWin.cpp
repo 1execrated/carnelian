@@ -122,13 +122,38 @@ void WebProcessPool::platformInitialize(NeedsGlobalStaticInitialization)
             process->releaseMemory([] { });
             tapped++;
         }
+        // the second half of the policy, and the only half that returns real memory: a release inside a live document
+        // is measured at about 8 mb, because the heap and the decoded resources belong to the document. a page that has
+        // been out of sight for twenty seconds gives up the document instead, shows a plain notice, and reloads itself
+        // when its window is on screen again. the page decides, and says why: visible, visible recently, a navigation in
+        // flight, or not a page that can be replaced.
+        unsigned suspended = 0;
+        char suspension[192];
+        size_t suspensionUsed = 0;
+        suspension[0] = 0;
+        for (auto& process : m_processes) {
+            if (process->state() != AuxiliaryProcessProxy::State::Running)
+                continue;
+            for (Ref page : process->pages()) {
+                auto result = page->suspendForMemoryPressure();
+                if (result == WebPageProxy::MemorySuspensionResult::Suspended)
+                    suspended++;
+                // why a page was left alone belongs on the record: the first version of this refused every live page
+                // with a reason nobody could see, and the count read zero for a run that looked healthy.
+                static const char* const names[] = { "suspended", "already", "no-frame", "visible", "recent", "pending", "not-navigable" };
+                int written = snprintf(suspension + suspensionUsed, sizeof(suspension) - suspensionUsed, " %d:%s",
+                    (int)process->coreProcessIdentifier().toUInt64(), names[(unsigned)result]);
+                if (written > 0 && suspensionUsed + (size_t)written < sizeof(suspension))
+                    suspensionUsed += (size_t)written;
+            }
+        }
         // the decision goes in the same file as every other ui side failure, so a gate can read whether the ladder
         // ran or whether the browser chose to do nothing and said so.
         if (FILE* file = fopen("M:/logs/ui-errors.txt", "a")) {
             SYSTEMTIME now;
             GetLocalTime(&now);
-            fprintf(file, "%02u:%02u:%02u.%03u memory policy: tapped=%u skippedVisible=%u%s\n",
-                now.wHour, now.wMinute, now.wSecond, now.wMilliseconds, tapped, skippedVisible, detail);
+            fprintf(file, "%02u:%02u:%02u.%03u memory policy: tapped=%u skippedVisible=%u suspended=%u%s%s\n",
+                now.wHour, now.wMinute, now.wSecond, now.wMilliseconds, tapped, skippedVisible, suspended, detail, suspension);
             fclose(file);
         }
     });

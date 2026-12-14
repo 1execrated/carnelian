@@ -15,6 +15,8 @@
  */
 
 #include "config.h"
+
+#include <array>
 #include "ProcessMemoryAccount.h"
 
 #if PLATFORM(WIN)
@@ -215,11 +217,19 @@ public:
         // video plays costs a refill, and a browser that spends its time refilling is slower, not smaller.
         bool released = false;
         auto pressureTime = MonotonicTime::now();
-        if (overCeiling)
-            ++m_consecutiveOverCeiling;
-        else
-            m_consecutiveOverCeiling = 0;
-        if (m_consecutiveOverCeiling >= 2 && m_pressureHandler
+        // two samples in a row was the original rule and it never fires on a page whose total breathes around the
+        // line: measured on the watch page, twelve samples over the ceiling and not one consecutive pair, because
+        // a sample under 1024 separates every pair. two of the last three is the same noise rejection and it holds
+        // against an oscillation the consecutive rule cannot see.
+        m_recentOver[m_recentOverIndex % m_recentOver.size()] = overCeiling;
+        ++m_recentOverIndex;
+        unsigned recentOverCount = 0;
+        for (bool wasOver : m_recentOver) {
+            if (wasOver)
+                ++recentOverCount;
+        }
+        m_consecutiveOverCeiling = overCeiling ? ++m_consecutiveOverCeiling : 0;
+        if (recentOverCount >= 2 && m_pressureHandler
             && (m_lastReleaseTime.isNaN() || pressureTime - m_lastReleaseTime > 30_s)) {
             m_lastReleaseTime = pressureTime;
             released = true;
@@ -231,10 +241,11 @@ public:
         }
 
         if (file) {
-            fprintf(file, "t=%.0f total_ws=%zu privWS=%zu commit=%zu procs=%u failed=%u over=%d ceiling_mb=%zu released=%d detail=[%s]\n",
+            fprintf(file, "t=%.0f total_ws=%zu privWS=%zu commit=%zu procs=%u failed=%u over=%d streak=%u handler=%d ceiling_mb=%zu released=%d detail=[%s]\n",
                 MonotonicTime::now().secondsSinceEpoch().milliseconds() / 1000.0,
                 totalWorkingSet / (1024 * 1024), totalPrivateWorkingSet / (1024 * 1024),
-                totalCommit / (1024 * 1024), processCount, failureCount, overCeiling ? 1 : 0, m_ceilingBytes / (1024 * 1024),
+                totalCommit / (1024 * 1024), processCount, failureCount, overCeiling ? 1 : 0,
+                static_cast<unsigned>(recentOverCount), m_pressureHandler ? 1 : 0, m_ceilingBytes / (1024 * 1024),
                 released ? 1 : 0,
                 reinterpret_cast<const char*>(detail.toString().utf8().data()));
             fclose(file);
@@ -247,6 +258,8 @@ private:
     Vector<ProcessID> m_processIDs;
     Lock m_processListLock;
     unsigned m_consecutiveOverCeiling { 0 };
+    std::array<bool, 3> m_recentOver { false, false, false };
+    unsigned m_recentOverIndex { 0 };
     MonotonicTime m_lastReleaseTime;
     String m_logPath;
     size_t m_ceilingBytes { 0 };

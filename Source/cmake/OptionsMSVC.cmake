@@ -82,6 +82,12 @@ MSVC_ADD_COMPILE_OPTIONS(/Zi /GS)
 # as it makes it unsafe to pointer-compare functions with identical definitions.
 add_link_options(/DEBUG /OPT:NOICF /OPT:REF)
 
+# Reproducible builds: without this lld stamps the PE header with the wall clock and seeds the pdb signature from the
+# same value, so two links of identical inputs differ in exactly six bytes (measured 2026.12.14, offsets 0x80 and
+# 0x472ffb0, 81 mb otherwise identical). /Brepro makes the timestamp a constant and the signature a hash of the
+# contents, which is what e4's "same commit, byte identical binaries" needs, and it is what a symbol server wants.
+add_link_options(/Brepro)
+
 # We do not use exceptions
 add_definitions(-D_HAS_EXCEPTIONS=0)
 string(REGEX REPLACE "/EH[-a-z]+" "" CMAKE_CXX_FLAGS ${CMAKE_CXX_FLAGS})

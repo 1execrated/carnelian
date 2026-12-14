@@ -71,7 +71,7 @@ messages -> GPUConnectionToWebProcess WantsDispatchMessage {
     CreateWCVideoLayer(WebCore::FloatSize size) -> (uint64_t identifier) Synchronous
     AcquireWCVideoLayerIdentifier(uint64_t identifier) -> (uint64_t newIdentifier) Synchronous
     AcquireWCVideoLayerSharedTexture(uint64_t identifier, WebCore::IntSize size) -> (uint64_t sharedHandle) Synchronous
-    UpdateWCVideoLayerTexture(uint64_t identifier, uint64_t sharedHandle, WebCore::IntSize size, uint32_t sequence) AllowedWhenWaitingForSyncReply
+    UpdateWCVideoLayerTexture(uint64_t identifier, uint64_t sharedHandle, WebCore::IntSize size, uint32_t sequence, uint32_t colorimetry) AllowedWhenWaitingForSyncReply
     ReleaseWCVideoLayer(uint64_t identifier) AllowedWhenWaitingForSyncReply
 #endif
 #endif

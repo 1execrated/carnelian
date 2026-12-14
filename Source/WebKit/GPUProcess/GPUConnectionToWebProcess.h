@@ -368,7 +368,7 @@ private:
     void createWCVideoLayer(WebCore::FloatSize, CompletionHandler<void(uint64_t)>&&);
     void acquireWCVideoLayerIdentifier(uint64_t identifier, CompletionHandler<void(uint64_t)>&&);
     void acquireWCVideoLayerSharedTexture(uint64_t identifier, WebCore::IntSize size, CompletionHandler<void(uint64_t)>&&);
-    void updateWCVideoLayerTexture(uint64_t identifier, uint64_t sharedHandle, WebCore::IntSize size, uint32_t sequence);
+    void updateWCVideoLayerTexture(uint64_t identifier, uint64_t sharedHandle, WebCore::IntSize size, uint32_t sequence, uint32_t colorimetry);
     void releaseWCVideoLayer(uint64_t identifier);
 #endif
 #endif

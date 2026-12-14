@@ -34,7 +34,7 @@ public:
     ~WCVideoLayerProxy() final;
 
     // WebCore::WCMediaPlatformLayer
-    void updateVideoFrame(uint64_t sharedHandle, const WebCore::IntSize&, uint32_t sequence) final;
+    void updateVideoFrame(uint64_t sharedHandle, const WebCore::IntSize&, uint32_t sequence, uint32_t colorimetry) final;
 
     // WebCore::WCPlatformLayer
     // the scene consumes an identifier when it binds the layer, so every time the layer update carries

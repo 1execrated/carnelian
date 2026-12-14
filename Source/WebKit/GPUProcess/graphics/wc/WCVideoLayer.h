@@ -19,6 +19,7 @@
 #if USE(GRAPHICS_LAYER_WC) && USE(GSTREAMER)
 
 #include <WebCore/IntSize.h>
+#include <WebCore/WCMediaPlatformLayer.h>
 #include <WebCore/TextureMapperPlatformLayer.h>
 #include <memory>
 #include <wtf/TZoneMalloc.h>
@@ -46,7 +47,7 @@ public:
     void paintToTextureMapper(WebCore::TextureMapper&, const WebCore::FloatRect&, const WebCore::TransformationMatrix&, float) final;
 
     // the real frame source, a keyed mutex shared texture from the web process player.
-    void setExternalTexture(uint64_t sharedHandle, const WebCore::IntSize&, uint32_t sequence);
+    void setExternalTexture(uint64_t sharedHandle, const WebCore::IntSize&, uint32_t sequence, uint32_t colorimetry);
     // the credit the writer needs: the last sequence this layer actually copied for a paint. it lives in a
     // named page shared with the web process, so publishing it costs one relaxed store and no message.
     void setCreditPointer(std::atomic<uint32_t>* credit) { m_credit = credit; }

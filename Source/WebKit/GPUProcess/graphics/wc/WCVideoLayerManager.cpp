@@ -80,7 +80,7 @@ std::optional<uint64_t> WCVideoLayerManager::acquireSharedTexture(uint64_t ident
     return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(handle));
 }
 
-void WCVideoLayerManager::updateTexture(uint64_t identifier, uint64_t sharedHandle, WebCore::IntSize size, uint32_t sequence)
+void WCVideoLayerManager::updateTexture(uint64_t identifier, uint64_t sharedHandle, WebCore::IntSize size, uint32_t sequence, uint32_t colorimetry)
 {
     auto* layer = m_layers.get(identifier);
     if (!layer)
@@ -91,7 +91,7 @@ void WCVideoLayerManager::updateTexture(uint64_t identifier, uint64_t sharedHand
     }
     if (!m_creditPages.contains(identifier))
         attachCreditPage(identifier, *layer);
-    layer->setExternalTexture(sharedHandle, size, sequence);
+    layer->setExternalTexture(sharedHandle, size, sequence, colorimetry);
 }
 
 void WCVideoLayerManager::attachCreditPage(uint64_t identifier, WCVideoLayer& layer)

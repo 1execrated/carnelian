@@ -333,7 +333,11 @@ static GstCaps* webkitVideoSinkGetCaps(GstBaseSink* baseSink, GstCaps* filter)
     if (!sink->priv->d3d11Memory)
         return GST_BASE_SINK_CLASS(webkit_video_sink_parent_class)->get_caps(baseSink, filter);
 
-    GRefPtr<GstCaps> caps = adoptGRef(gst_caps_from_string("video/x-raw(memory:D3D11Memory),format=NV12"));
+    // two formats, because a 10 bit stream decodes to p010 and an 8 bit one to nv12. the sink used to name only nv12,
+    // so a main10 file failed to negotiate at all: measured, "streaming stopped, reason not-negotiated (-4)" with
+    // d3d12h265dec sitting there perfectly willing to decode it. the planes are wrapped by angle from whatever twin the
+    // frame copied into, so the sink does not need to know which of the two it is.
+    GRefPtr<GstCaps> caps = adoptGRef(gst_caps_from_string("video/x-raw(memory:D3D11Memory),format={ NV12, P010_10LE }"));
     if (filter) {
         GRefPtr<GstCaps> intersection = adoptGRef(gst_caps_intersect_full(filter, caps.get(), GST_CAPS_INTERSECT_FIRST));
         return intersection.leakRef();

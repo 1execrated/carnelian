@@ -41,7 +41,7 @@ public:
     std::optional<uint64_t> createLayer(WebCore::ProcessIdentifier, WebCore::FloatSize);
     std::optional<uint64_t> acquireIdentifier(uint64_t identifier);
     std::optional<uint64_t> acquireSharedTexture(uint64_t identifier, const WebCore::IntSize&);
-    void updateTexture(uint64_t identifier, uint64_t sharedHandle, WebCore::IntSize, uint32_t sequence);
+    void updateTexture(uint64_t identifier, uint64_t sharedHandle, WebCore::IntSize, uint32_t sequence, uint32_t colorimetry);
     void destroyLayer(uint64_t identifier);
 
 private:

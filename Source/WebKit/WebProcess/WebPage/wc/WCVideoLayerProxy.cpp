@@ -80,7 +80,7 @@ Vector<uint64_t> WCVideoLayerProxy::takeContentBufferIdentifiers()
     return identifiers;
 }
 
-void WCVideoLayerProxy::updateVideoFrame(uint64_t sharedHandle, const WebCore::IntSize& size, uint32_t sequence)
+void WCVideoLayerProxy::updateVideoFrame(uint64_t sharedHandle, const WebCore::IntSize& size, uint32_t sequence, uint32_t colorimetry)
 {
     if (!m_identifier || !sharedHandle)
         return;
@@ -103,7 +103,7 @@ void WCVideoLayerProxy::updateVideoFrame(uint64_t sharedHandle, const WebCore::I
         }
     }
     if (auto* connection = WebProcess::singleton().existingGPUProcessConnection())
-        connection->connection().send(Messages::GPUConnectionToWebProcess::UpdateWCVideoLayerTexture(m_identifier, sharedHandle, size, sequence), 0);
+        connection->connection().send(Messages::GPUConnectionToWebProcess::UpdateWCVideoLayerTexture(m_identifier, sharedHandle, size, sequence, colorimetry), 0);
 }
 
 uint32_t WCVideoLayerProxy::paintedCredit() const

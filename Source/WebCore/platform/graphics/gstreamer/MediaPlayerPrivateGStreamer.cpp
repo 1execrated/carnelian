@@ -5220,6 +5220,70 @@ static void stage2BridgeLog(const char* format, ...)
 }
 #endif
 
+#if PLATFORM(WIN) && USE(GRAPHICS_LAYER_WC)
+// what the frame's samples mean, read from the caps the sink negotiated. measured on this port: every frame used to be
+// drawn through a hardcoded bt709 matrix and a bt709 transfer, which is correct for the whole sdr world and wrong for
+// wide gamut or pq content - the picture comes out with the wrong hue and, for pq, far too bright.
+//
+// WEBKIT_VIDEO_COLORIMETRY exists because a pq stream cannot be produced on this box: the encoders here (x264, x265 via
+// mf, vp9, svt-av1) all drop the colour description on the floor, so every 10 bit file in the tree advertises bt709 even
+// when it is not. the override substitutes only the description, not the pixels, and it is logged every time it is used.
+static WebCore::VideoColorimetry frameColorimetryFromCaps(GstCaps* caps)
+{
+    WebCore::VideoColorimetry::Matrix matrix = WebCore::VideoColorimetry::Matrix::Bt709;
+    WebCore::VideoColorimetry::Transfer transfer = WebCore::VideoColorimetry::Transfer::Bt709;
+    bool fullRange = false;
+
+    if (caps && gst_caps_get_size(caps)) {
+        GstVideoInfo info;
+        if (gst_video_info_from_caps(&info, caps)) {
+            fullRange = GST_VIDEO_INFO_IS_RGB(&info) || info.colorimetry.range == GST_VIDEO_COLOR_RANGE_0_255;
+            switch (info.colorimetry.matrix) {
+            case GST_VIDEO_COLOR_MATRIX_BT2020:
+                matrix = WebCore::VideoColorimetry::Matrix::Bt2020NonConstantLuminance;
+                break;
+            case GST_VIDEO_COLOR_MATRIX_BT601:
+                matrix = WebCore::VideoColorimetry::Matrix::Smpte170m;
+                break;
+            default:
+                matrix = WebCore::VideoColorimetry::Matrix::Bt709;
+                break;
+            }
+            switch (info.colorimetry.transfer) {
+            case GST_VIDEO_TRANSFER_SMPTE2084:
+                transfer = WebCore::VideoColorimetry::Transfer::Pq;
+                break;
+            case GST_VIDEO_TRANSFER_ARIB_STD_B67:
+                transfer = WebCore::VideoColorimetry::Transfer::Hlg;
+                break;
+            default:
+                transfer = WebCore::VideoColorimetry::Transfer::Bt709;
+                break;
+            }
+        }
+    }
+
+    if (const char* overrideSetting = getenv("WEBKIT_VIDEO_COLORIMETRY")) {
+        String value = String::fromUTF8(overrideSetting);
+        if (value == "bt2020-pq"_s) {
+            matrix = WebCore::VideoColorimetry::Matrix::Bt2020NonConstantLuminance;
+            transfer = WebCore::VideoColorimetry::Transfer::Pq;
+        } else if (value == "bt2020"_s)
+            matrix = WebCore::VideoColorimetry::Matrix::Bt2020NonConstantLuminance;
+        else if (value == "601"_s)
+            matrix = WebCore::VideoColorimetry::Matrix::Smpte170m;
+        else if (value == "pq"_s)
+            transfer = WebCore::VideoColorimetry::Transfer::Pq;
+        static bool logged = false;
+        if (!logged) {
+            logged = true;
+            stage2BridgeLog("colorimetry overridden by WEBKIT_VIDEO_COLORIMETRY=%s\n", overrideSetting);
+        }
+    }
+    return { WebCore::VideoColorimetry::from(matrix, transfer, fullRange) };
+}
+#endif
+
 // the frame bridge definition lives at the top of the file so the player's unique_ptr member can be
 // destroyed anywhere in this translation unit.
 
@@ -5284,6 +5348,8 @@ void MediaPlayerPrivateGStreamer::pushFrameToWCPlatformLayer(GRefPtr<GstSample>&
     s_loopWatchdogStreamStage = 22;
     if (ensured && m_wcFrameBridge->push(source, subresource)) {
         ++s_loopWatchdogPushes;
+        // the colour description travels with the frame, not with the player: a stream can change it mid flight.
+        auto colorimetry = frameColorimetryFromCaps(gst_sample_get_caps(sample.get()));
         if (!m_wcBridgeFrameLogged) {
             m_wcBridgeFrameLogged = true;
             stage2BridgeLog("first shared frame %ux%u handle=%llu\n", desc.Width, desc.Height, static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(m_wcFrameBridge->sharedHandle)));
@@ -5296,7 +5362,7 @@ void MediaPlayerPrivateGStreamer::pushFrameToWCPlatformLayer(GRefPtr<GstSample>&
         // only the ipc send and the damage request go to the main thread, the frame belongs to the
         // compositor now. without the repaint nothing tells the page that a new video frame exists,
         // the accelerated path skips the draw timer that used to do it.
-        RunLoop::mainSingleton().dispatch([weakThis = ThreadSafeWeakPtr { *this }, handle, size, sequence]() mutable {
+        RunLoop::mainSingleton().dispatch([weakThis = ThreadSafeWeakPtr { *this }, handle, size, sequence, colorimetry]() mutable {
             auto dispatchStart = MonotonicTime::now();
             auto dispatchTimer = makeScopeExit([&] {
                 ++s_loopWatchdogDispatchCount;
@@ -5308,7 +5374,7 @@ void MediaPlayerPrivateGStreamer::pushFrameToWCPlatformLayer(GRefPtr<GstSample>&
             if (protectedThis->m_wcPlatformLayer) {
                 if (getenv("WEBKIT_STAGE2_GPU_TEXTURE"))
                     protectedThis->m_wcPlatformLayer->ensureSharedTextureHandle(size);
-                protectedThis->m_wcPlatformLayer->updateVideoFrame(handle, size, sequence);
+                protectedThis->m_wcPlatformLayer->updateVideoFrame(handle, size, sequence, colorimetry.bits);
             }
             if (RefPtr player = protectedThis->m_player.get())
                 player->repaint();

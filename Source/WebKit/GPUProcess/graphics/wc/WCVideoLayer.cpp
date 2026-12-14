@@ -84,6 +84,51 @@ static const std::array<GLfloat, 16> bt709YUVToRGBMatrix {
     0.0f, 0.0f, 0.0f, 1.0f,
 };
 
+// the other two matrices the port can meet: wide gamut bt2020 non constant luminance and the sd bt601 one. values are
+// the published limited range coefficients for an 8 or 10 bit yuv frame, in the same row layout as above (y, cb, cr,
+// offset per output channel).
+static const std::array<GLfloat, 16> bt2020YUVToRGBMatrix {
+    1.164384f, 0.0f, 1.678674f, -0.972945f,
+    1.164384f, -0.187326f, -0.650424f, 0.301483f,
+    1.164384f, 2.141772f, 0.0f, -1.133402f,
+    0.0f, 0.0f, 0.0f, 1.0f,
+};
+
+static const std::array<GLfloat, 16> bt601YUVToRGBMatrix {
+    1.164384f, 0.0f, 1.596027f, -0.874202f,
+    1.164384f, -0.391762f, -0.812968f, 0.531668f,
+    1.164384f, 2.017232f, 0.0f, -1.085631f,
+    0.0f, 0.0f, 0.0f, 1.0f,
+};
+
+// the matrix the frame asks for. a full range frame keeps the same chroma coefficients but no luma scaling and no
+// offsets, which is the same arithmetic with the limited range factors divided out.
+static std::array<GLfloat, 16> yuvToRGBMatrixFor(WebCore::VideoColorimetry described)
+{
+    std::array<GLfloat, 16> matrix;
+    switch (described.matrix()) {
+    case WebCore::VideoColorimetry::Matrix::Bt2020NonConstantLuminance:
+        matrix = bt2020YUVToRGBMatrix;
+        break;
+    case WebCore::VideoColorimetry::Matrix::Smpte170m:
+        matrix = bt601YUVToRGBMatrix;
+        break;
+    case WebCore::VideoColorimetry::Matrix::Bt709:
+        matrix = bt709YUVToRGBMatrix;
+        break;
+    }
+    if (described.fullRange()) {
+        constexpr GLfloat inverseLumaScale = 1.0f / 1.164384f;
+        for (unsigned row = 0; row < 3; ++row) {
+            matrix[row * 4 + 0] *= inverseLumaScale;
+            matrix[row * 4 + 1] *= inverseLumaScale;
+            matrix[row * 4 + 2] *= inverseLumaScale;
+            matrix[row * 4 + 3] = 0.0f;
+        }
+    }
+    return matrix;
+}
+
 struct WCVideoLayer::Impl {
     bool externalOwned { false };
     EGLDisplay display { EGL_NO_DISPLAY };
@@ -106,6 +151,9 @@ struct WCVideoLayer::Impl {
     ID3D11Texture2D* twin { nullptr };
     uint32_t width { 0 };
     uint32_t height { 0 };
+    // the packed colour description of the current frame (see WebCore::VideoColorimetry). zero means bt709 / bt709 /
+    // limited range, which is what every frame on this port was drawn with before this existed.
+    uint32_t colorimetry { 0 };
 
     // synthetic source, decoded here
     GstD3D11Device* gstDevice { nullptr };
@@ -652,9 +700,17 @@ void WCVideoLayer::destroySyntheticSource()
     }
 }
 
-void WCVideoLayer::setExternalTexture(uint64_t sharedHandle, const WebCore::IntSize& size, uint32_t sequence)
+void WCVideoLayer::setExternalTexture(uint64_t sharedHandle, const WebCore::IntSize& size, uint32_t sequence, uint32_t colorimetry)
 {
     auto& impl = *m_impl;
+    // the colour word rides with every frame, so a stream that changes its description mid flight is followed. it is
+    // logged when it changes, because a frame that is drawn with the wrong matrix is a colour bug nobody can see in a
+    // counter and everybody can see on screen.
+    if (impl.colorimetry != colorimetry) {
+        impl.colorimetry = colorimetry;
+        WebCore::VideoColorimetry described { colorimetry };
+        externalSourceLog("colorimetry now %s / %s full-range=%d\n", described.matrixName(), described.transferName(), described.fullRange() ? 1 : 0);
+    }
     // a frame arriving here is what damages the scene, so the count on this line and the repaint count in the ui
     // process say whether the damage is being produced or being thrown away.
     static unsigned s_externalArrivals = 0;
@@ -1118,7 +1174,11 @@ void WCVideoLayer::paintToTextureMapper(WebCore::TextureMapper& textureMapper, c
             glFinish();
 
         std::array<GLuint, 2> textures { impl.textures[0], impl.textures[1] };
-        textureMapper.drawTextureSemiPlanarYUV(textures, false, bt709YUVToRGBMatrix, { }, targetRect, modelViewMatrix, opacity, WebCore::TextureMapper::TransferFunction::Bt709);
+        WebCore::VideoColorimetry described { impl.colorimetry };
+        auto frameMatrix = yuvToRGBMatrixFor(described);
+        auto frameTransfer = described.transfer() == WebCore::VideoColorimetry::Transfer::Pq
+            ? WebCore::TextureMapper::TransferFunction::Pq : WebCore::TextureMapper::TransferFunction::Bt709;
+        textureMapper.drawTextureSemiPlanarYUV(textures, false, frameMatrix, { }, targetRect, modelViewMatrix, opacity, frameTransfer);
         return;
     }
 
@@ -1197,13 +1257,17 @@ void WCVideoLayer::paintToTextureMapper(WebCore::TextureMapper& textureMapper, c
     }
 
     std::array<GLuint, 2> textures { impl.textures[0], impl.textures[1] };
+    WebCore::VideoColorimetry described { impl.colorimetry };
+    auto frameMatrix = yuvToRGBMatrixFor(described);
+    auto frameTransfer = described.transfer() == WebCore::VideoColorimetry::Transfer::Pq
+        ? WebCore::TextureMapper::TransferFunction::Pq : WebCore::TextureMapper::TransferFunction::Bt709;
     if (impl.finishInstrumentation) {
         auto drawStart = MonotonicTime::now();
-        textureMapper.drawTextureSemiPlanarYUV(textures, false, bt709YUVToRGBMatrix, { }, targetRect, modelViewMatrix, opacity, WebCore::TextureMapper::TransferFunction::Bt709);
+        textureMapper.drawTextureSemiPlanarYUV(textures, false, frameMatrix, { }, targetRect, modelViewMatrix, opacity, frameTransfer);
         glFinish();
         impl.drawGpuTimes.append((MonotonicTime::now() - drawStart).milliseconds());
     } else
-        textureMapper.drawTextureSemiPlanarYUV(textures, false, bt709YUVToRGBMatrix, { }, targetRect, modelViewMatrix, opacity, WebCore::TextureMapper::TransferFunction::Bt709);
+        textureMapper.drawTextureSemiPlanarYUV(textures, false, frameMatrix, { }, targetRect, modelViewMatrix, opacity, frameTransfer);
 }
 
 } // namespace WebKit

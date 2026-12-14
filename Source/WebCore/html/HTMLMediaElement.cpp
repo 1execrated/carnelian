@@ -1538,6 +1538,15 @@ void HTMLMediaElement::checkPlaybackTargetCompatibility()
 
 MediaError* HTMLMediaElement::error() const
 {
+    // a media error is built at the moment the element gives up, and source selection gives up before the
+    // pipeline has said anything, so the message is the fallback sentence and the engine's own words arrive a
+    // moment later. the page reads the message from here, so the refresh belongs here: no timer, no second
+    // error event, and a page that asks later gets the reason the engine wrote down. aborted keeps its own
+    // text because a load that the page itself stopped is not the engine's failure.
+    if (m_error && m_player && m_error->code() != MediaError::MEDIA_ERR_ABORTED) {
+        if (auto message = m_player->lastErrorMessage(); !message.isEmpty() && message != m_error->message())
+            m_error = MediaError::create(m_error->code(), WTF::move(message));
+    }
     return m_error.get();
 }
 

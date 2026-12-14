@@ -130,6 +130,24 @@ FrameHistogram& frameHistogram()
 }
 #endif
 
+// a video node that stops painting is one of two things: the page detached its contents layer, or the node is
+// still in the map and no longer under the root the scene paints from. walking children is the only way to tell
+// them apart, and the budget stops a malformed tree from turning a once a second line into a hang.
+static bool reachableFromRoot(WebCore::TextureMapperLayer* node, const WebCore::TextureMapperLayer* target, unsigned& budget)
+{
+    if (!node || !budget)
+        return false;
+    if (node == target)
+        return true;
+    if (!--budget)
+        return false;
+    for (auto* child : node->children()) {
+        if (reachableFromRoot(child, target, budget))
+            return true;
+    }
+    return false;
+}
+
 } // anonymous namespace
 
 namespace WebKit {
@@ -153,6 +171,7 @@ public:
     void platformLayerWillBeDestroyed() override
     {
         contentBuffer = nullptr;
+        debugContentsLayer = nullptr;
         texmapLayer.setContentsLayer(nullptr);
     }
 
@@ -167,6 +186,9 @@ public:
     std::unique_ptr<WebCore::TextureMapperSparseBackingStore> backingStore;
     std::unique_ptr<WebCore::TextureMapperLayer> backdropLayer;
     WCContentBuffer* contentBuffer { nullptr };
+    // the pointer handed to texmapLayer.setContentsLayer, kept so a diagnostic can tell "the page detached the
+    // picture" from "the node is still here but no longer under the root". TextureMapperLayer has no getter.
+    WebCore::TextureMapperPlatformLayer* debugContentsLayer { nullptr };
     Markable<WebCore::LayerHostingContextIdentifier> hostIdentifier;
 };
 
@@ -677,6 +699,7 @@ std::optional<UpdateInfo> WCScene::update(WCUpdateInfo&& update)
                     layer->contentBuffer->setClient(nullptr);
                     layer->contentBuffer = nullptr;
                 }
+                layer->debugContentsLayer = nullptr;
                 layer->texmapLayer.setContentsLayer(nullptr);
             } else {
                 WCContentBuffer* contentBuffer = nullptr;
@@ -692,7 +715,8 @@ std::optional<UpdateInfo> WCScene::update(WCUpdateInfo&& update)
                         layer->contentBuffer->setClient(nullptr);
                     contentBuffer->setClient(layer);
                     layer->contentBuffer = contentBuffer;
-                    layer->texmapLayer.setContentsLayer(contentBuffer->platformLayer());
+                    layer->debugContentsLayer = contentBuffer->platformLayer();
+                    layer->texmapLayer.setContentsLayer(layer->debugContentsLayer);
                 }
             }
         }
@@ -719,6 +743,29 @@ std::optional<UpdateInfo> WCScene::update(WCUpdateInfo&& update)
     m_lastViewport = update.viewport;
     m_lastOffscreenFrame = m_usesOffscreenRendering || static_cast<bool>(update.remoteContextHostedIdentifier);
     m_rootLayerID = update.rootLayer;
+
+    // a4: the freeze is a video node that keeps being announced and never painted, and the two ways that happens
+    // look identical from the layer's own log. this line separates them once a second: a node with contents=0 was
+    // detached by the page, a node with reachable=0 is in the map but out of the tree, and both at once means the
+    // page's commit dropped the picture without saying so.
+    static MonotonicTime s_lastAttachmentLog;
+    auto attachmentNow = MonotonicTime::now();
+    if (s_lastAttachmentLog.isNaN() || attachmentNow - s_lastAttachmentLog >= 1_s) {
+        s_lastAttachmentLog = attachmentNow;
+        auto* rootTexmap = m_layers.contains(*m_rootLayerID) ? &m_layers.get(*m_rootLayerID)->texmapLayer : nullptr;
+        for (auto& entry : m_layers) {
+            auto& layer = entry.value;
+            if (!layer->contentBuffer && !layer->debugContentsLayer)
+                continue;
+            unsigned budget = 20000;
+            bool reachable = rootTexmap && reachableFromRoot(rootTexmap, &layer->texmapLayer, budget);
+            sceneRepaintLog("video node layer=%p id=%llu reachable=%d size=%.0fx%.0f visible=%d draws=%d opacity=%.2f contents=%p\n",
+                static_cast<void*>(layer.get()), entry.key.object().toUInt64(), reachable ? 1 : 0,
+                layer->texmapLayer.size().width(), layer->texmapLayer.size().height(),
+                layer->texmapLayer.contentsAreVisible() ? 1 : 0, layer->texmapLayer.drawsContent() ? 1 : 0,
+                layer->texmapLayer.opacity(), static_cast<void*>(layer->debugContentsLayer));
+        }
+    }
 
 #if USE(GSTREAMER)
     if (m_stage2OverlayTest) {

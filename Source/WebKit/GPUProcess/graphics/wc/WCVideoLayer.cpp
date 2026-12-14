@@ -160,6 +160,21 @@ struct WCVideoLayer::Impl {
     Vector<double> copyGpuTimes;
     Vector<double> drawGpuTimes;
     bool finishInstrumentation { false };
+
+    // a4: a rendition switch is a new frame size, and the claim to sign is that video rate holds inside one
+    // second of it. the ordinary 120 copy line is two seconds wide and cannot answer that, so the first sixty
+    // copies after a size change are timed on their own and printed when the window closes. a window that
+    // never closes is itself the finding: it says the switch cost the stream.
+    bool switchActive { false };
+    MonotonicTime switchStart;
+    WebCore::IntSize switchSize;
+    uint32_t switchCopies { 0 };
+    uint32_t switchAnnounceStart { 0 };
+    double switchMaxGap { 0 };
+    // every announce, so a switch window can compare copies against the frames the sender actually offered. the
+    // stream's own frame rate is not sixty: youtube serves 480p at thirty, and thirty three copies a second after a
+    // switch to 480p is the layer keeping up with the stream rather than the layer falling behind.
+    uint32_t announceCount { 0 };
     unsigned openFailures { 0 };
     bool deadTexture { false };
 };
@@ -494,6 +509,7 @@ bool WCVideoLayer::openExternalTexture()
         twinDesc.CPUAccessFlags = 0;
         twinDesc.ArraySize = 1;
         twinDesc.MipLevels = 1;
+        auto twinStart = MonotonicTime::now();
         ID3D11Texture2D* twin = nullptr;
         hr = impl.device->CreateTexture2D(&twinDesc, nullptr, &twin);
         if (FAILED(hr) || !twin) {
@@ -507,6 +523,8 @@ bool WCVideoLayer::openExternalTexture()
             impl.twin->Release();
         impl.twin = twin;
         impl.planesStale = true;
+        externalSourceLog("twin recreated %ux%u in %.1f ms\n", impl.width, impl.height,
+            (MonotonicTime::now() - twinStart).milliseconds());
     }
 
     // the texture being read becomes the spare, so alternating handles costs two opens in total
@@ -578,6 +596,7 @@ void* WCVideoLayer::createOwnedSharedTexture(const WebCore::IntSize& size)
     D3D11_TEXTURE2D_DESC twinDesc = desc;
     twinDesc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
     twinDesc.MiscFlags = 0;
+        auto twinStart = MonotonicTime::now();
     ID3D11Texture2D* twin = nullptr;
     hr = impl.device->CreateTexture2D(&twinDesc, nullptr, &twin);
     if (FAILED(hr) || !twin) {
@@ -652,7 +671,20 @@ void WCVideoLayer::setExternalTexture(uint64_t sharedHandle, const WebCore::IntS
         }
     }
     impl.externalMode = true;
+    ++impl.announceCount;
     impl.lastAnnounceTime = MonotonicTime::now();
+    // a size change is a rendition switch. it is recorded here, at the announce, because the copy that follows
+    // is the thing that has to arrive at video rate, and the gap before it is the switch's cost.
+    if (!impl.pendingSize.isEmpty() && impl.pendingSize != size) {
+        impl.switchActive = true;
+        impl.switchCopies = 0;
+        impl.switchMaxGap = 0;
+        impl.switchStart = MonotonicTime::now();
+        impl.switchSize = size;
+        impl.switchAnnounceStart = impl.announceCount;
+        externalSourceLog("rendition switch to %dx%d (was %dx%d) at seq=%u copies=%u\n",
+            size.width(), size.height(), impl.pendingSize.width(), impl.pendingSize.height(), sequence, m_copyCount);
+    }
     impl.pendingHandle = sharedHandle;
     impl.pendingSize = size;
     impl.externalSequence = sequence;
@@ -698,6 +730,9 @@ void WCVideoLayer::destroyPlanes()
 bool WCVideoLayer::bindPlanes()
 {
     auto& impl = *m_impl;
+    // the pbuffer wrap and the two texture binds are what a rendition switch pays for, so they are timed where
+    // they happen rather than inferred from the copy gap that follows them.
+    auto bindStart = MonotonicTime::now();
     // the pbuffer is created against whichever twin existed first, so a twin swap has to tear the
     // planes down or the compositor keeps sampling the old texture
     if (impl.planesStale)
@@ -730,6 +765,7 @@ bool WCVideoLayer::bindPlanes()
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     }
     impl.planesBound = true;
+    externalSourceLog("planes bound in %.1f ms %ux%u\n", (MonotonicTime::now() - bindStart).milliseconds(), impl.width, impl.height);
     return true;
 }
 
@@ -990,6 +1026,9 @@ void WCVideoLayer::paintToTextureMapper(WebCore::TextureMapper& textureMapper, c
                 ++impl.copyGapCount;
                 ++impl.copyGapBins[std::min<size_t>(impl.copyGapBins.size() - 1, static_cast<size_t>(gap))];
                 impl.copyGapMax = std::max(impl.copyGapMax, gap);
+                if (impl.switchActive && impl.switchCopies) {
+                    impl.switchMaxGap = std::max(impl.switchMaxGap, gap);
+                }
                 if (gap >= 25) {
                     ++impl.copyGapOver25;
                     // a gap is either the producer being late or this paint being late. the announce age and
@@ -1003,6 +1042,14 @@ void WCVideoLayer::paintToTextureMapper(WebCore::TextureMapper& textureMapper, c
             impl.lastCopyTime = copyDone;
             impl.lastCopyMissCount = impl.externalMissCount;
             impl.lastPaintedSequence = impl.externalSequence;
+            if (impl.switchActive && ++impl.switchCopies >= 60) {
+                auto elapsed = (copyDone - impl.switchStart).milliseconds();
+                auto announced = impl.announceCount - impl.switchAnnounceStart;
+                externalSourceLog("rendition switch held %dx%d copies=60 announces=%u in %.0f ms maxgap=%.1f (%.1f copies a second, kept up=%d)\n",
+                    impl.switchSize.width(), impl.switchSize.height(), announced, elapsed, impl.switchMaxGap,
+                    elapsed > 0 ? 60000.0 / elapsed : 0.0, announced && announced <= 62 ? 1 : 0);
+                impl.switchActive = false;
+            }
             // mark this copy so a later paint can ask whether the gpu finished it, and only then publish the
             // credit. relaxed is enough: the writer uses it to pick a slot it may write and synchronises nothing
             // else with it. one query is ever in flight, so a paint that arrives while the last one is still

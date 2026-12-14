@@ -171,6 +171,19 @@ static bool stage2EnvOn(const char* name)
 static std::atomic<int> s_loopWatchdogMainStage { 0 };
 static std::atomic<int> s_loopWatchdogStreamStage { 0 };
 static std::atomic<unsigned> s_loopWatchdogPushes { 0 };
+// the state the pipeline itself last reported. written from the bus handler on the main thread and read by the
+// watchdog thread, so a freeze line can say whether the pipeline was PLAYING or stuck in a transition: with both
+// instrumented threads idle, "no data arrived" and "waiting for a preroll that never comes" look identical.
+static std::atomic<int> s_loopWatchdogPipelineState { 0 };
+static std::atomic<int> s_loopWatchdogPipelinePending { 0 };
+// a once a second tick from the main run loop. when a freeze leaves both instrumented threads at stage zero, the
+// question is whether the main thread is idle or blocked, and a counter that stops answering is the answer.
+static std::atomic<unsigned> s_loopWatchdogMainHeartbeat { 0 };
+// how much work the main thread actually did with the frames: one dispatch per announce, and the time inside it.
+// when the copies a second fall below the pushes a second, this says whether the main thread refused the work or
+// took so long per frame that the queue collapsed to the rate it could answer.
+static std::atomic<uint64_t> s_loopWatchdogDispatchUs { 0 };
+static std::atomic<uint32_t> s_loopWatchdogDispatchCount { 0 };
 
 struct LoopWatchdogStage {
     explicit LoopWatchdogStage(int stage) { s_loopWatchdogMainStage = stage; }
@@ -193,10 +206,11 @@ static void startLoopWatchdog()
             for (;;) {
                 sleep(1_s);
                 if (FILE* file = fopen("M:/logs/loop-watchdog.txt", "a")) {
-                    fprintf(file, "t=%.1f main=%d stream=%d pushes=%u\n",
+                    fprintf(file, "t=%.1f main=%d stream=%d pushes=%u pipeline=%d pending=%d mainhb=%u dispatch=%u dispatchUs=%llu\n",
                         (WTF::MonotonicTime::now() - start).seconds(),
                         s_loopWatchdogMainStage.load(), s_loopWatchdogStreamStage.load(),
-                        s_loopWatchdogPushes.load());
+                        s_loopWatchdogPushes.load(), s_loopWatchdogPipelineState.load(), s_loopWatchdogPipelinePending.load(), s_loopWatchdogMainHeartbeat.load(),
+                        s_loopWatchdogDispatchCount.load(), static_cast<unsigned long long>(s_loopWatchdogDispatchUs.load()));
                     fclose(file);
                 }
             }
@@ -2857,7 +2871,11 @@ void MediaPlayerPrivateGStreamer::handleMessage(GstMessage* message)
 
         g_free(errorDebug);
         errorDebug = nullptr;
-        m_errorMessage = String(byteCast<char8_t>(unsafeSpan(err->message)));
+        // the element that raised it belongs in the text the page reads, not only in the log: "the stream is in
+        // the wrong format" does not say who said so, and a page that shows the reason should show a sentence
+        // that names an owner.
+        m_errorMessage = makeString(String::fromUTF8(GST_OBJECT_NAME(GST_MESSAGE_SRC(message))), ": "_s,
+            String(byteCast<char8_t>(unsafeSpan(err->message))));
 #if ENABLE(MEDIA_TELEMETRY)
         MediaTelemetryReport::singleton().reportPlaybackState(MediaTelemetryReport::AVPipelineState::PlaybackError, m_errorMessage);
 #endif
@@ -5263,6 +5281,11 @@ void MediaPlayerPrivateGStreamer::pushFrameToWCPlatformLayer(GRefPtr<GstSample>&
         // compositor now. without the repaint nothing tells the page that a new video frame exists,
         // the accelerated path skips the draw timer that used to do it.
         RunLoop::mainSingleton().dispatch([weakThis = ThreadSafeWeakPtr { *this }, handle, size, sequence]() mutable {
+            auto dispatchStart = MonotonicTime::now();
+            auto dispatchTimer = makeScopeExit([&] {
+                ++s_loopWatchdogDispatchCount;
+                s_loopWatchdogDispatchUs += static_cast<uint64_t>((MonotonicTime::now() - dispatchStart).microseconds());
+            });
             RefPtr protectedThis = weakThis.get();
             if (!protectedThis)
                 return;
@@ -5301,6 +5324,11 @@ void MediaPlayerPrivateGStreamer::pushFrameToWCPlatformLayer(GRefPtr<GstSample>&
 
 void MediaPlayerPrivateGStreamer::checkWCBridgeProgress()
 {
+    ++s_loopWatchdogMainHeartbeat;
+    if (pipeline()) {
+        s_loopWatchdogPipelineState = static_cast<int>(GST_STATE(pipeline()));
+        s_loopWatchdogPipelinePending = static_cast<int>(GST_STATE_PENDING(pipeline()));
+    }
 #if PLATFORM(WIN) && USE(GRAPHICS_LAYER_WC)
     auto now = MonotonicTime::now();
     if (m_wcFrameBridge && m_wcFrameBridge->m_pushCount != m_wcStallLastPush) {

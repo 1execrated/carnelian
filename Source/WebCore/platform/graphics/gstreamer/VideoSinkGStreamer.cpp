@@ -93,6 +93,9 @@ static GRefPtr<GstSample> webkitVideoSinkRequestRender(WebKitVideoSink*, GstBuff
 //
 // 10 render entered, 11 requestRender, 12 sample made, 13 in the player's repaint handler, 14 handler returned.
 static std::atomic<int> s_sinkStage { 0 };
+// the last pts the sink was handed. a frozen pts next to a stage of zero separates "no frame arrived" from
+// "a frame arrived and was dropped", which is the first question a freeze asks.
+static std::atomic<guint64> s_sinkLastPts { 0 };
 
 static void startSinkWatchdog()
 {
@@ -104,7 +107,7 @@ static void startSinkWatchdog()
             for (;;) {
                 sleep(1_s);
                 if (FILE* file = fopen("M:/logs/loop-watchdog.txt", "a")) {
-                    fprintf(file, "sink=%d state=%d\n", s_sinkStage.load(), 0);
+                    fprintf(file, "sink=%d pts=%llu\n", s_sinkStage.load(), static_cast<unsigned long long>(s_sinkLastPts.load()));
                     fclose(file);
                 }
             }
@@ -197,10 +200,12 @@ static GRefPtr<GstSample> webkitVideoSinkRequestRender(WebKitVideoSink* sink, Gs
 
 static GstFlowReturn webkitVideoSinkRender(GstBaseSink* baseSink, GstBuffer* buffer)
 {
+    WebKitVideoSink* sink = WEBKIT_VIDEO_SINK(baseSink);
     startSinkWatchdog();
     s_sinkStage = 10;
+    if (GST_BUFFER_PTS_IS_VALID(buffer))
+        s_sinkLastPts = GST_BUFFER_PTS(buffer);
     auto clearStage = makeScopeExit([] { s_sinkStage = 0; });
-    WebKitVideoSink* sink = WEBKIT_VIDEO_SINK(baseSink);
     if (sink->priv->scheduler.requestRender(sink, buffer))
         return GST_FLOW_OK;
     // returning error here ends the stream, so it has to be visible: the buffer that was refused, the caps
@@ -263,8 +268,15 @@ static gboolean webkitVideoSinkSetCaps(GstBaseSink* baseSink, GstCaps* caps)
 
     // a rendition switch is a caps change, so this line is where a 4k to 720p drop, a format change the
     // bridge cannot copy, or a renegotiation the sink never sees all become readable without a debug build.
+    // the clock is wall time because the thing this line is read against is a capture loop outside the browser,
+    // and a counter since start cannot be lined up with a screenshot.
     gchar* capsString = gst_caps_to_string(caps);
-    sinkErrorLog("sink caps: element=%s %s\n", GST_OBJECT_NAME(sink), capsString ? capsString : "(null)");
+    GDateTime* now = g_date_time_new_now_local();
+    gchar* stamp = now ? g_date_time_format(now, "%H:%M:%S.%f") : nullptr;
+    sinkErrorLog("sink caps: element=%s %s at=%s\n", GST_OBJECT_NAME(sink), capsString ? capsString : "(null)", stamp ? stamp : "(no clock)");
+    g_free(stamp);
+    if (now)
+        g_date_time_unref(now);
     g_free(capsString);
 
     GstVideoInfo videoInfo;

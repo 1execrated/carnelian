@@ -1309,7 +1309,9 @@ private:
     URL m_currentSrc;
     MediaUniqueIdentifier m_currentIdentifier;
 
-    RefPtr<MediaError> m_error;
+    // mutable because the message is refreshed lazily in the error getter: the engine usually explains itself
+    // after the element has already given up on the source (see HTMLMediaElement::error()).
+    mutable RefPtr<MediaError> m_error;
 
     struct PendingSeek {
         WTF_DEPRECATED_MAKE_STRUCT_FAST_ALLOCATED(PendingSeek);

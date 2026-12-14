@@ -92,9 +92,17 @@ void WebProcessPool::platformInitialize(NeedsGlobalStaticInitialization)
         // evicts the decoded frames a playing page is about to show.
         unsigned tapped = 0;
         unsigned skippedVisible = 0;
+        char detail[256];
+        size_t used = 0;
+        detail[0] = 0;
         for (auto& process : m_processes) {
             if (process->state() != AuxiliaryProcessProxy::State::Running)
                 continue;
+            // the diagnostic column: the pid and what the proxy says about its pages, so a run can tell "the ladder
+            // chose not to tap" from "the page was never marked visible in the first place".
+            int written = snprintf(detail + used, sizeof(detail) - used, " %d:v%u", (int)process->coreProcessIdentifier().toUInt64(), process->visiblePageCount());
+            if (written > 0 && used + (size_t)written < sizeof(detail))
+                used += (size_t)written;
             if (process->visiblePageCount()) {
                 skippedVisible++;
                 continue;
@@ -107,8 +115,8 @@ void WebProcessPool::platformInitialize(NeedsGlobalStaticInitialization)
         if (FILE* file = fopen("M:/logs/ui-errors.txt", "a")) {
             SYSTEMTIME now;
             GetLocalTime(&now);
-            fprintf(file, "%02u:%02u:%02u.%03u memory policy: tapped=%u skippedVisible=%u\n",
-                now.wHour, now.wMinute, now.wSecond, now.wMilliseconds, tapped, skippedVisible);
+            fprintf(file, "%02u:%02u:%02u.%03u memory policy: tapped=%u skippedVisible=%u%s\n",
+                now.wHour, now.wMinute, now.wSecond, now.wMilliseconds, tapped, skippedVisible, detail);
             fclose(file);
         }
     });

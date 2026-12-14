@@ -482,6 +482,13 @@ protected:
     // the video branch can go quiet with nothing failing anywhere: a one second watchdog says whether the
     // pipeline is still PLAYING and the sink starved, or the element was paused out from under us.
     void checkWCBridgeProgress();
+    // a device that the driver dropped takes the decoder with it, and the only repair is a new decoder on a new
+    // device, which is what this does: READY and back up, bounded to four times a session and never twice inside
+    // four seconds.
+    void restartAfterWCDeviceLoss();
+    unsigned m_wcLossCount { 0 };
+    unsigned m_wcDeviceLossRecoveries { 0 };
+    MonotonicTime m_wcLastDeviceLossRecovery;
     std::unique_ptr<RunLoop::Timer> m_wcStallTimer;
     unsigned m_wcStallLastPush { 0 };
     MonotonicTime m_wcStallLastProgress;

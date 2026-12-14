@@ -224,6 +224,15 @@ static void startLoopWatchdog()
     });
 }
 
+// a device is gone when the runtime answers one of these three: removed (the adapter or the driver dropped it),
+// hung (the gpu stopped answering and the watchdog reset it) or reset (a recovery completed and every object made
+// before it is dead). all three mean the same thing here: nothing created on that device is usable again, and the
+// only repair is a new device, which means a new decoder element, which means restarting the pipeline.
+static bool isDeviceLostCode(HRESULT code)
+{
+    return code == DXGI_ERROR_DEVICE_REMOVED || code == DXGI_ERROR_DEVICE_HUNG || code == DXGI_ERROR_DEVICE_RESET;
+}
+
 // the bridge between the decoder and the compositor process. the decoder pool textures are decoder
 // bind only and not shareable, so each frame is gpu copied into a keyed mutex protected texture that
 // is shared with the gpu process by handle. no cpu pixels.
@@ -327,12 +336,71 @@ struct MediaPlayerPrivateGStreamer::WCVideoFrameBridge {
         return true;
     }
 
+    // a real removal is a driver event that cannot be scheduled, so the injection stands in for the one thing this
+    // code can observe about it: the device answering FAILED on every call, until the pipeline has been restarted and
+    // a decoder on a live device hands over a frame. the window is bounded and short (300 ms by default), so the
+    // recovery the gate reads is the pipeline's own cost on top of that floor and never a number this hook invented.
+    static Seconds injectedLossWindow()
+    {
+        static const Seconds window = [] {
+            auto* value = getenv("WEBKIT_FORCE_DEVICE_LOSS_MS");
+            return Seconds::fromMilliseconds(value ? atoi(value) : 300);
+        }();
+        return window;
+    }
+
+    void noteDeviceLost(HRESULT reason, const char* where, bool injected)
+    {
+        ++m_lossCount;
+        m_lastLossTime = MonotonicTime::now();
+        m_lossRecovered = false;
+        m_lossReportedInWindow = true;
+        stage2BridgeLog("DEVICE LOST reason=0x%08lx where=%s calls=%u pushes=%u seq=%u loss=%u path=bridge-rebuild%s\n",
+            static_cast<unsigned long>(reason), where, m_callCount, m_pushCount, sequence, m_lossCount,
+            injected ? " (injected, the detection itself is not exercised)" : "");
+        // every object made on that device is dead with it, and holding them only makes the next call answer the
+        // same removal code. the player restarts the pipeline, and the first frame from the new decoder meets a
+        // bridge with no device at all, which is the branch that allocates.
+        reset();
+    }
+
+    // a device that is gone raises nothing: every call keeps answering with the same removal code and the frames
+    // simply stop reaching the compositor, which from the outside is a stream that went quiet. asking the runtime
+    // costs a load of its own state word, so it is asked on one call in thirty rather than on all of them, and the
+    // caller is named so a log says which stage met it.
+    bool deviceGone(ID3D11Device* checked, const char* where)
+    {
+        if (!checked)
+            return false;
+        ++m_deviceChecks;
+        bool injected = m_injectedLossTime && MonotonicTime::now() - m_injectedLossTime < injectedLossWindow();
+        if (!injected && (m_deviceChecks % 30))
+            return false;
+        HRESULT reason = injected ? DXGI_ERROR_DEVICE_HUNG : checked->GetDeviceRemovedReason();
+        if (!FAILED(reason))
+            return false;
+        // one report per window: the frames keep arriving from the dead device until the restart tears it down, and a
+        // line per attempt would bury the one that matters under thirty copies of itself.
+        if (!m_lossReportedInWindow)
+            noteDeviceLost(reason, where, injected);
+        return true;
+    }
+
     bool ensure(ID3D11Texture2D* source, const D3D11_TEXTURE2D_DESC& sourceDesc, WebCore::WCMediaPlatformLayer* proxy)
     {
         ID3D11Device* sourceDevice = nullptr;
         source->GetDevice(&sourceDevice);
         if (!sourceDevice)
             return false;
+        // a rebuild may only happen on a device that answers for itself: a removed device keeps saying so, and the
+        // device the driver gave the new decoder says S_OK. a fresh device can be created at the address of a freed
+        // one, so the answer decides and the address never does. the call also clears the report latch, which is what
+        // makes a loss on a later device a second line instead of a silence.
+        if (deviceGone(sourceDevice, "ensure")) {
+            sourceDevice->Release();
+            return false;
+        }
+        m_lossReportedInWindow = false;
 
         // log the device the frame came from, not ours: ours is null on the first call and right
         // after a reset, and dereferencing it there took the whole web process down when youtube
@@ -438,6 +506,17 @@ struct MediaPlayerPrivateGStreamer::WCVideoFrameBridge {
         // the keyed mutex is optional: the ring path shares plain textures, which have no mutex at all and whose
         // content a reader can see without one.
         if (!context || !sharedTexture)
+            return false;
+        // a real removal is a driver event that cannot be scheduled, and a repair nobody has watched run is not a
+        // repair, so this hook arms the window in which the device answers FAILED, once, and everything after that is
+        // the measured path. the line says injected, so no run can mistake it for a device the driver really dropped.
+        static const unsigned forcedLossAfter = [] {
+            auto* value = getenv("WEBKIT_FORCE_DEVICE_LOSS");
+            return value ? static_cast<unsigned>(atoi(value)) : 0u;
+        }();
+        if (forcedLossAfter && !m_injectedLossTime && m_callCount > forcedLossAfter)
+            m_injectedLossTime = MonotonicTime::now();
+        if (deviceGone(device, "push"))
             return false;
         auto start = WTF::MonotonicTime::now();
         // this runs on the gstreamer streaming thread, not the web process main thread (triggerRepaint
@@ -643,6 +722,11 @@ struct MediaPlayerPrivateGStreamer::WCVideoFrameBridge {
         ++m_slotReleases[static_cast<size_t>(slotIndex)];
         auto total = (WTF::MonotonicTime::now() - start).milliseconds();
         m_pushCount++;
+        if (m_lastLossTime && !m_lossRecovered) {
+            m_lossRecovered = true;
+            stage2BridgeLog("RECOVERED %.1f ms after DEVICE LOST loss=%u slot=%u pushes=%u\n",
+                (start - m_lastLossTime).milliseconds(), m_lossCount, slotIndex, m_pushCount);
+        }
         s_loopWatchdogStreamStage = 26;
         if (!(m_pushCount % 60))
             stage2BridgeLog("bridge calls=%u ok=%u acquireFail=%u total=%.1f copy=%.1f gpuCopy=%.2f slot=%d creditPicks=%u creditBusy=%u\n",
@@ -681,6 +765,19 @@ struct MediaPlayerPrivateGStreamer::WCVideoFrameBridge {
     unsigned m_pushCount { 0 };
     unsigned m_releaseFailCount { 0 };
     unsigned m_callCount { 0 };
+    // how many times a device was seen gone, and how many of those the player has already answered. the player
+    // compares the two on a refused frame, so a second loss after a recovery is answered again and a loss that
+    // was already paid for costs nothing.
+    unsigned m_lossCount { 0 };
+    unsigned m_deviceChecks { 0 };
+    // when the loss was met and whether a frame has crossed since, so the recovery is timed from the event itself
+    // rather than inferred from a counter that prints once a second.
+    MonotonicTime m_lastLossTime;
+    bool m_lossRecovered { false };
+    // when the injected window was armed, and whether the loss inside it has already been reported, so the fault
+    // injection prints once and the real device is asked on the same schedule as always.
+    MonotonicTime m_injectedLossTime;
+    bool m_lossReportedInWindow { false };
     uint32_t width { 0 };
     uint32_t height { 0 };
     DXGI_FORMAT format { DXGI_FORMAT_UNKNOWN };
@@ -5384,6 +5481,18 @@ void MediaPlayerPrivateGStreamer::pushFrameToWCPlatformLayer(GRefPtr<GstSample>&
             m_wcBridgeWarned = true;
             stage2BridgeLog("could not share the decoded frame (ensure or push failed)\n");
         }
+        // a lost device is answered once per loss, on the main thread: the bridge has already dropped everything it
+        // held on that device, and what is left is the decoder element, which cannot be repaired in place because
+        // its device came with it. the comparison of the two counts is what makes this fire once.
+        if (m_wcFrameBridge && m_wcFrameBridge->m_lossCount != m_wcLossCount) {
+            m_wcLossCount = m_wcFrameBridge->m_lossCount;
+            stage2BridgeLog("DEVICE LOST recovery requested loss=%u\n", m_wcLossCount);
+            RunLoop::mainSingleton().dispatch([weakThis = ThreadSafeWeakPtr { *this }]() mutable {
+                RefPtr protectedThis = weakThis.get();
+                if (protectedThis)
+                    protectedThis->restartAfterWCDeviceLoss();
+            });
+        }
         // a refused handoff used to be permanent for the stream, because the compositor only learns
         // that a new frame exists from a successful push, so one missed acquire stopped painting for
         // good and every later frame starved. asking for a repaint is what breaks that circle.
@@ -5402,6 +5511,46 @@ void MediaPlayerPrivateGStreamer::pushFrameToWCPlatformLayer(GRefPtr<GstSample>&
     }
     s_loopWatchdogStreamStage = 23;
     source->Release();
+}
+
+void MediaPlayerPrivateGStreamer::restartAfterWCDeviceLoss()
+{
+    // bounded twice: four recoveries in a session, and never two inside four seconds. a driver that removes the
+    // device every few seconds is a broken driver, and a player that restarts the pipeline forever would hide it.
+    static constexpr unsigned maxDeviceLossRecoveries = 4;
+    static constexpr auto deviceLossCooldown = 4_s;
+    auto now = MonotonicTime::now();
+    if (m_wcDeviceLossRecoveries >= maxDeviceLossRecoveries
+        || (!m_wcLastDeviceLossRecovery.isNaN() && now - m_wcLastDeviceLossRecovery < deviceLossCooldown)) {
+        stage2BridgeLog("DEVICE LOST recovery refused loss=%u recoveries=%u (bounded)\n", m_wcLossCount, m_wcDeviceLossRecoveries);
+        return;
+    }
+    ++m_wcDeviceLossRecoveries;
+    m_wcLastDeviceLossRecovery = now;
+    bool mediaSource = isMediaSource();
+    stage2BridgeLog("DEVICE LOST recovery start loss=%u recoveries=%u mse=%d pos=%.2f ready=%d\n",
+        m_wcLossCount, m_wcDeviceLossRecoveries, mediaSource ? 1 : 0, m_cachedPosition.toDouble(), static_cast<int>(m_readyState));
+    // READY tears the decoder down and with it the device the decoder owned, and the way back up builds a new one.
+    // the reset flag suppresses the errors this teardown raises, exactly as the loop recovery uses it, and it is
+    // cleared as soon as the state change has been issued so nothing else is swallowed.
+    m_didErrorOccur = false;
+    m_shouldResetPipeline = true;
+    changePipelineState(GST_STATE_READY);
+    m_shouldResetPipeline = false;
+    if (mediaSource) {
+        // an mse stream has no url to re-open: its frames come from the source buffers, which stay where they are,
+        // so the way back is the state change alone.
+        m_isSeeking = false;
+        m_isSeekPending = false;
+        if (!m_isPaused)
+            changePipelineState(GST_STATE_PLAYING);
+        stage2BridgeLog("DEVICE LOST recovery done loss=%u path=mse-pipeline-restart\n", m_wcLossCount);
+        return;
+    }
+    setPlaybinURL(m_url);
+    if (!m_isPaused)
+        changePipelineState(GST_STATE_PLAYING);
+    stage2BridgeLog("DEVICE LOST recovery done loss=%u path=pipeline-restart url=%s\n", m_wcLossCount, m_url.string().utf8().data());
 }
 
 void MediaPlayerPrivateGStreamer::checkWCBridgeProgress()

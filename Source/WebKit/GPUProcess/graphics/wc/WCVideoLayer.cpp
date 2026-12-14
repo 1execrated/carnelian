@@ -225,6 +225,12 @@ struct WCVideoLayer::Impl {
     uint32_t announceCount { 0 };
     unsigned openFailures { 0 };
     bool deadTexture { false };
+    // the compositor's own device, the one angle and the whole scene are built on. when the driver drops it nothing
+    // created here can be read or written again, and angle cannot rebuild it from inside this process, so the layer
+    // says so once and paints the marker instead of a frozen frame. the counter is what keeps the question to one
+    // driver call a second.
+    bool compositorDeviceLost { false };
+    unsigned deviceChecks { 0 };
 };
 
 WCVideoLayer::WCVideoLayer()
@@ -855,6 +861,13 @@ void WCVideoLayer::paintToTextureMapper(WebCore::TextureMapper& textureMapper, c
         return;
     }
 
+    // the same marker for the same reason one level down: a lost compositor device leaves this layer with a texture
+    // it can no longer sample, and a frozen last frame is the lie the marker exists to break.
+    if (m_impl->compositorDeviceLost) {
+        textureMapper.drawSolidColor(targetRect, modelViewMatrix, WebCore::Color { WebCore::SRGBA<uint8_t> { 158, 20, 20 } }, true);
+        return;
+    }
+
     if (m_failed)
         return;
 
@@ -1007,6 +1020,22 @@ void WCVideoLayer::paintToTextureMapper(WebCore::TextureMapper& textureMapper, c
             auto b = MonotonicTime::now();
             impl.context->CopySubresourceRegion(impl.twin, 0, 0, 0, 0, impl.externalTexture, 0, nullptr);
             impl.context->Flush();
+            // the copy returns void, so a device that is gone has to be asked for its reason. one paint in sixty is a
+            // driver call a second at video rate, and a lost device answers the same code forever, so asking rarely
+            // costs nothing. the injected branch stands in for the detection alone, because a real removal is a
+            // driver event that cannot be scheduled; the line says injected so no run mistakes it for one.
+            static const bool forceLoss = getenv("WEBKIT_WC_FORCE_DEVICE_LOSS");
+            if (impl.device && (forceLoss || !(++impl.deviceChecks % 60))) {
+                HRESULT reason = forceLoss ? DXGI_ERROR_DEVICE_HUNG : impl.device->GetDeviceRemovedReason();
+                if (FAILED(reason)) {
+                    impl.compositorDeviceLost = true;
+                    externalSourceLog("DEVICE LOST on the compositor device reason=0x%08lx copies=%u seq=%u%s, angle owns that device so this process paints the marker\n",
+                        static_cast<unsigned long>(reason), m_copyCount, impl.externalSequence,
+                        forceLoss ? " (injected by WEBKIT_WC_FORCE_DEVICE_LOSS, the detection itself is not exercised)" : "");
+                    releasePlanes();
+                    return;
+                }
+            }
             // a layer painted as flat green is a sampled texture of zeros, and the question that decides the fix is
             // which of the two textures is zero: if the source the compositor opened has the picture, the copy is
             // broken; if the source is zero too, the compositor opened the wrong texture or the writer wrote zeros.

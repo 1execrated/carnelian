@@ -3904,6 +3904,18 @@ void WebPageProxy::updateActivityState(OptionSet<ActivityState> flagsToUpdate)
         internals().activityState.add(ActivityState::IsLoading);
     if (flagsToUpdate & ActivityState::IsCapturingMedia && internals().mediaState.containsAny(MediaProducer::ActiveCaptureMask))
         internals().activityState.add(ActivityState::IsCapturingMedia);
+
+    // the visible page token has to follow the state, not only the transition. dispatchActivityStateChange() takes it
+    // when `changed & IsVisible`, but updateActivityState() is also called directly - notably from
+    // finishAttachingToWebProcess(), which runs before any dispatch has ever happened - and that sets IsVisible
+    // without a token, after which no transition remains to take one. measured on the windows port: every page
+    // reported itself visible through the page client while WebProcessProxy::visiblePageCount() read 0 for its whole
+    // life, and the memory ladder could therefore not tell a foreground page from a background one.
+    if (internals().activityState.contains(ActivityState::IsVisible)) {
+        if (!internals().visiblePageToken)
+            internals().visiblePageToken = protect(legacyMainFrameProcess())->visiblePageToken();
+    } else if (internals().visiblePageToken)
+        internals().visiblePageToken = nullptr;
 }
 
 void WebPageProxy::updateActivityState()

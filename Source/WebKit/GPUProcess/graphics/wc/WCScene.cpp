@@ -669,6 +669,10 @@ std::optional<UpdateInfo> WCScene::update(WCUpdateInfo&& update)
         if (layerUpdate.changes & WCLayerChange::PlatformLayer) {
             if (!layerUpdate.platformLayer.hasLayer) {
                 if (layer->contentBuffer) {
+                    if (FILE* file = fopen("M:/logs/scene-repaints.txt", "a")) {
+                        fprintf(file, "scene detach layer=%p\n", static_cast<void*>(layer));
+                        fclose(file);
+                    }
                     layer->contentBuffer->setClient(nullptr);
                     layer->contentBuffer = nullptr;
                 }
@@ -678,6 +682,11 @@ std::optional<UpdateInfo> WCScene::update(WCUpdateInfo&& update)
                 for (auto identifier : layerUpdate.platformLayer.identifiers)
                     contentBuffer = WCContentBufferManager::singleton().releaseContentBufferIdentifier(m_webProcessIdentifier, identifier);
                 if (contentBuffer) {
+                    if (FILE* file = fopen("M:/logs/scene-repaints.txt", "a")) {
+                        fprintf(file, "scene attach layer=%p id=%llu\n", static_cast<void*>(layer),
+                            contentBuffer->identifier().toUInt64());
+                        fclose(file);
+                    }
                     if (layer->contentBuffer)
                         layer->contentBuffer->setClient(nullptr);
                     contentBuffer->setClient(layer);

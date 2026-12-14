@@ -63,6 +63,8 @@ Vector<uint64_t> WCVideoLayerProxy::takeContentBufferIdentifiers()
 {
     // the first handoff uses the identifier from the create message, after the scene consumed it ask
     // for a fresh one, the gpu process keeps handing the same buffer identifier back after release.
+    // reusing an identifier that the scene has already released was measured on 2026.12.13 to stop the local
+    // 4k60 page presenting as well (paints 7, schedule 21, zero presents), so the fresh request stays.
     auto identifiers = WebCore::WCPlatformLayer::takeContentBufferIdentifiers();
     if (!identifiers.isEmpty() || !m_identifier)
         return identifiers;

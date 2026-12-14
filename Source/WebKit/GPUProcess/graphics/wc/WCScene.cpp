@@ -473,7 +473,7 @@ void WCScene::repaintLastFrame()
             primaryDisplayInfo(panelSize, panelHz);
             static const char* panelLabel = getenv("WEBKIT_PRESENT_PANEL");
             if (FILE* file = fopen("M:/logs/scene-repaints.txt", "a")) {
-                fprintf(file, "present n=%u rate=%.1f/s interval=%d panel=%s(box) %dx%d @%.0f hz | req=%u dropped=%u ran=%u | updates=%u %.1f/%.1f/%.1f ms total/max/last | dispatch=%u %.1f/%.1f ms avg/max | ctx=%.1f/%.1f rest=%.1f/%.1f ms avg/max | split rel=%.1f lyr=%.1f pnt=%.1f swp=%.1f tail=%.1f ms avg | total p50=%.2f p90=%.2f | paint p50=%.2f | swap p50=%.2f p90=%.2f max=%.2f\n",
+                fprintf(file, "present n=%u rate=%.1f/s interval=%d panel=%s(box) %dx%d @%.0f hz | req=%u dropped=%u ran=%u | updates=%u %.1f/%.1f/%.1f ms total/max/last | dispatch=%u %.1f/%.1f ms avg/max | ctx=%.1f/%.1f rest=%.1f/%.1f ms avg/max | split rel=%.1f lyr=%.1f pnt=%.1f swp=%.1f tail=%.1f ms avg | splitmax rel=%.1f lyr=%.1f pnt=%.1f swp=%.1f tail=%.1f ms | total p50=%.2f p90=%.2f | paint p50=%.2f | swap p50=%.2f p90=%.2f max=%.2f\n",
                     static_cast<unsigned>(s_repaintCount), presentsPerSecond, m_context->swapInterval(),
                     panelLabel ? panelLabel : "primary", panelSize.width(), panelSize.height(), panelHz,
                     s_repaintRequests, s_repaintDropped, s_repaintsRan,
@@ -486,6 +486,7 @@ void WCScene::repaintLastFrame()
                     s_updateCount ? s_updatePaintTotalMs / s_updateCount : 0.0,
                     s_updateCount ? s_updateSwapTotalMs / s_updateCount : 0.0,
                     s_updateCount ? s_updateTailTotalMs / s_updateCount : 0.0,
+                    s_updateReleaseMaxMs, s_updateLayersMaxMs, s_updatePaintMaxMs, s_updateSwapMaxMs, s_updateTailMaxMs,
                     at(samples, 0.50), at(samples, 0.90),
                     at(paints, 0.50), at(swaps, 0.50), at(swaps, 0.90), swaps.last());
                 fclose(file);

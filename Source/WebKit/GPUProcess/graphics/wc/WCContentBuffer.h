@@ -81,6 +81,19 @@ private:
     }
     void setPlatformLayerNeedsDisplay() override
     {
+        // this is the only door a decoded frame has into the scene, and it is shut whenever m_client is null.
+        static unsigned s_needsDisplayCalls = 0;
+        static unsigned s_needsDisplayDropped = 0;
+        ++s_needsDisplayCalls;
+        if (!m_client)
+            ++s_needsDisplayDropped;
+        if (s_needsDisplayCalls <= 10 || !(s_needsDisplayCalls % 60)) {
+            if (FILE* file = fopen("M:/logs/scene-repaints.txt", "a")) {
+                fprintf(file, "needsDisplay n=%u dropped=%u attached=%d\n",
+                    s_needsDisplayCalls, s_needsDisplayDropped, m_client ? 1 : 0);
+                fclose(file);
+            }
+        }
         if (m_client)
             m_client->platformLayerNeedsDisplay();
     }

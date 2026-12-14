@@ -49,9 +49,9 @@ if (USE_GSTREAMER)
         glib/GSpanExtras.cpp
     )
 
-    # a gtk hack normally exports these for the webcore gstreamer headers, the win port has none
+    # a gtk hack normally exports these for the webcore gstreamer headers, the win port has none.
+    # glib/GLibExtras.h was deleted upstream in the roll to wpewebkit-2.54.3 and its contents are elsewhere now.
     list(APPEND WTF_PUBLIC_HEADERS
-        glib/GLibExtras.h
         glib/GMallocString.h
         glib/GRefPtr.h
         glib/GSpanExtras.h

@@ -111,7 +111,6 @@ list(APPEND WebCore_SOURCES
     platform/win/KeyEventWin.cpp
     platform/win/LoggingWin.cpp
     platform/win/MIMETypeRegistryWin.cpp
-    platform/win/MainThreadSharedTimerWin.cpp
     platform/win/PasteboardWin.cpp
     platform/win/PlatformMouseEventWin.cpp
     platform/win/PlatformPasteboardWin.cpp

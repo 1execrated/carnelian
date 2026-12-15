@@ -351,6 +351,10 @@ private:
     DWORD msTillNextTimer();
     void fireTimers();
     HWND m_runLoopMessageWindow;
+    // A waitable timer the run loop arms for its next deadline. MsgWaitForMultipleObjectsEx rounds its *timeout* to
+    // the system clock tick (15.6 ms by default), so every 1 ms timer was delivered up to 15 ms late; the same call
+    // wakes the instant an object signals, so the deadline goes on a timer object instead of in the timeout.
+    HANDLE m_deadlineTimer { nullptr };
     Deque<TimerBase*> m_timers;
 
     Lock m_loopLock;

@@ -27,6 +27,7 @@
 #include <wtf/RunLoop.h>
 
 #include <algorithm>
+#include <stdio.h>
 #include <wtf/WindowsExtras.h>
 
 #if USE(GSTREAMER)
@@ -119,6 +120,15 @@ LRESULT RunLoop::wndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
 void RunLoop::run()
 {
     auto& runLoop = RunLoop::currentSingleton();
+    // Temporary diagnosis for §10 s1, dead unless WEBKIT_RUNLOOP_TRACE names a file: every wait is written out with
+    // what it asked for and what it got, because the timer arithmetic says one thing and the page measures another.
+    FILE* trace = nullptr;
+    if (const char* tracePath = getenv("WEBKIT_RUNLOOP_TRACE")) {
+        trace = fopen(tracePath, "a");
+        if (trace)
+            fprintf(trace, "--- run loop in pid %lu, deadline timer %s\n", static_cast<unsigned long>(GetCurrentProcessId()),
+                runLoop.m_deadlineTimer ? "created" : "MISSING");
+    }
     while (true) {
         runLoop.fireTimers();
 #if USE(GSTREAMER)
@@ -138,8 +148,31 @@ void RunLoop::run()
 #if USE(GSTREAMER)
         timeout = glibWaitTimeout(glibContext, timeout);
 #endif
-        if (timeout > 0)
-            ::MsgWaitForMultipleObjectsEx(0, nullptr, timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        if (timeout > 0) {
+            // The deadline goes on a waitable timer and the wait watches that handle. A *timeout* passed to
+            // MsgWaitForMultipleObjectsEx is rounded up to the system clock tick, 15.6 ms by default, so a 1 ms
+            // timer used to be delivered anywhere from 1 to 15 ms late: measured as one setTimeout(0) hop costing
+            // 15.3 ms in this engine against 4.5 ms in chrome. Waiting on a signalling object has no such rounding.
+            LARGE_INTEGER before;
+            QueryPerformanceCounter(&before);
+            if (runLoop.m_deadlineTimer) {
+                LARGE_INTEGER dueTime;
+                dueTime.QuadPart = -static_cast<LONGLONG>(timeout) * 10000LL; // relative, 100 ns units
+                if (::SetWaitableTimerEx(runLoop.m_deadlineTimer, &dueTime, 0, nullptr, nullptr, nullptr, 0))
+                    ::MsgWaitForMultipleObjectsEx(1, &runLoop.m_deadlineTimer, timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                else
+                    ::MsgWaitForMultipleObjectsEx(0, nullptr, timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                ::CancelWaitableTimer(runLoop.m_deadlineTimer);
+            } else
+                ::MsgWaitForMultipleObjectsEx(0, nullptr, timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            if (trace) {
+                LARGE_INTEGER after;
+                QueryPerformanceCounter(&after);
+                fprintf(trace, "wait asked %lu ms, got %.3f ms\n", timeout,
+                    static_cast<double>(after.QuadPart - before.QuadPart) * 1000.0 / 10000000.0);
+                fflush(trace);
+            }
+        }
     }
 }
 
@@ -212,10 +245,18 @@ RunLoop::RunLoop()
     m_runLoopMessageWindow = ::CreateWindow(kRunLoopMessageWindowClassName, nullptr, 0,
         CW_USEDEFAULT, 0, CW_USEDEFAULT, 0, HWND_MESSAGE, nullptr, nullptr, this);
     RELEASE_ASSERT(::IsWindow(m_runLoopMessageWindow));
+
+    // A high resolution waitable timer asks the kernel for sub-millisecond expiry without raising the clock tick for
+    // the whole process the way timeBeginPeriod does, so timer heavy pages do not cost the machine extra wakeups.
+    m_deadlineTimer = ::CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    if (!m_deadlineTimer)
+        m_deadlineTimer = ::CreateWaitableTimerW(nullptr, FALSE, nullptr);
 }
 
 RunLoop::~RunLoop()
 {
+    if (m_deadlineTimer)
+        ::CloseHandle(m_deadlineTimer);
     ::DestroyWindow(m_runLoopMessageWindow);
 }
 

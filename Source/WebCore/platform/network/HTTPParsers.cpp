@@ -366,6 +366,91 @@ StringView filenameFromHTTPContentDisposition(StringView value LIFETIME_BOUND)
     return { };
 }
 
+// RFC 6266 lets a server carry a name in a form an http header cannot: charset'lang'percent-encoded, under the
+// `filename*` parameter. Only the plain `filename=` form was read here, so a site that sends only the extended form -
+// which is every site with a non ascii name, and a good part of the cdns - had its name silently replaced by the last
+// segment of the url. this decodes both, and prefers the extended form when a server sends both, which is what the rfc
+// asks a client to do.
+static Vector<uint8_t> percentDecodedBytesOfSuggestion(StringView value)
+{
+    Vector<uint8_t> bytes;
+    bytes.reserveInitialCapacity(value.length());
+    auto hexValue = [](char16_t digit) -> int {
+        if (digit >= '0' && digit <= '9')
+            return digit - '0';
+        if (digit >= 'a' && digit <= 'f')
+            return digit - 'a' + 10;
+        if (digit >= 'A' && digit <= 'F')
+            return digit - 'A' + 10;
+        return -1;
+    };
+    for (size_t index = 0; index < value.length(); ++index) {
+        char16_t character = value[index];
+        if (character == '%' && index + 2 < value.length()) {
+            int high = hexValue(value[index + 1]);
+            int low = hexValue(value[index + 2]);
+            if (high >= 0 && low >= 0) {
+                bytes.append(static_cast<uint8_t>(high * 16 + low));
+                index += 2;
+                continue;
+            }
+        }
+        if (character < 0x80) {
+            bytes.append(static_cast<uint8_t>(character));
+            continue;
+        }
+        // a code unit that was already decoded upstream: keep it as utf-8 so the name is not mangled
+        if (character < 0x800) {
+            bytes.append(static_cast<uint8_t>(0xC0 | (character >> 6)));
+            bytes.append(static_cast<uint8_t>(0x80 | (character & 0x3F)));
+        } else {
+            bytes.append(static_cast<uint8_t>(0xE0 | (character >> 12)));
+            bytes.append(static_cast<uint8_t>(0x80 | ((character >> 6) & 0x3F)));
+            bytes.append(static_cast<uint8_t>(0x80 | (character & 0x3F)));
+        }
+    }
+    return bytes;
+}
+
+String filenameFromHTTPContentDispositionDecoded(StringView value)
+{
+    StringView extendedName;
+    StringView plainName;
+    for (auto keyValuePair : value.split(';')) {
+        size_t valueStartPos = keyValuePair.find('=');
+        if (valueStartPos == notFound)
+            continue;
+
+        auto key = keyValuePair.left(valueStartPos).trim(isUnicodeCompatibleASCIIWhitespace<char16_t>);
+        auto parameter = keyValuePair.substring(valueStartPos + 1).trim(isUnicodeCompatibleASCIIWhitespace<char16_t>);
+        if (parameter.length() > 1 && parameter[0] == '"')
+            parameter = parameter.substring(1, parameter.length() - 2);
+
+        if (key == "filename*"_s && extendedName.isNull())
+            extendedName = parameter;
+        else if (key == "filename"_s && plainName.isNull())
+            plainName = parameter;
+    }
+
+    if (!extendedName.isNull()) {
+        // charset'lang'value, where lang may be empty
+        constexpr char16_t quoteCharacter = '\'';
+        auto firstQuote = extendedName.find(quoteCharacter);
+        auto secondQuote = firstQuote == notFound ? notFound : extendedName.find(quoteCharacter, firstQuote + 1);
+        auto encoded = (firstQuote == notFound || secondQuote == notFound) ? extendedName : extendedName.substring(secondQuote + 1);
+        auto bytes = percentDecodedBytesOfSuggestion(encoded);
+        return String::fromUTF8WithLatin1Fallback(bytes.span());
+    }
+
+    if (!plainName.isNull()) {
+        if (plainName.is8Bit())
+            return String::fromUTF8WithLatin1Fallback(plainName.span8());
+        return plainName.toString();
+    }
+
+    return { };
+}
+
 String extractMIMETypeFromMediaType(const String& mediaType)
 {
     unsigned position = 0;

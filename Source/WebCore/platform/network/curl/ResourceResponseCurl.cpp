@@ -133,11 +133,11 @@ void ResourceResponse::appendHTTPHeaderField(const String& header)
 
 String ResourceResponse::platformSuggestedFilename() const
 {
-    auto value = httpHeaderField(HTTPHeaderName::ContentDisposition);
-    StringView contentDisposition = filenameFromHTTPContentDisposition(value);
-    if (contentDisposition.is8Bit())
-        return String::fromUTF8WithLatin1Fallback(contentDisposition.span8());
-    return contentDisposition.toString();
+    // filename= and filename*=, in one place: the plain form cannot carry a name that is not latin-1, and every site
+    // with a non ascii name sends the extended form instead. before this, the extended form was silently dropped and
+    // the download was named after the last segment of the url (measured, gates/download-names.sh).
+    const String contentDisposition = httpHeaderField(HTTPHeaderName::ContentDisposition);
+    return filenameFromHTTPContentDispositionDecoded(contentDisposition);
 }
 
 }

@@ -91,6 +91,8 @@ NODELETE WEBCORE_EXPORT bool isValidHTTPToken(const String&);
 NODELETE bool isValidHTTPToken(StringView);
 std::optional<WallTime> parseHTTPDate(const String&);
 StringView filenameFromHTTPContentDisposition(StringView value LIFETIME_BOUND);
+// RFC 6266 filename= and filename*= decoded to a String: the extended form carries a name the header cannot spell
+WEBCORE_EXPORT String filenameFromHTTPContentDispositionDecoded(StringView value);
 WEBCORE_EXPORT String extractMIMETypeFromMediaType(const String&);
 WEBCORE_EXPORT StringView extractCharsetFromMediaType(StringView mediaType LIFETIME_BOUND);
 XSSProtectionDisposition parseXSSProtectionHeader(const String& header, String& failureReason, unsigned& failurePosition, String& reportURL);

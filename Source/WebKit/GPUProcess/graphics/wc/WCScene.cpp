@@ -24,6 +24,26 @@
  */
 
 #include "config.h"
+#include <cstdio>
+#include <cstdlib>
+
+// Diagnostic traces are opt-in. They used to write to a fixed M:/logs path on every one of these code paths, which
+// is an absolute path a user machine does not have, unbacked file growth, and on the frame and video paths real I/O
+// in the hot loop. Set WEBKIT_TRACE_DIR to a directory to get them; without it nothing is written and nothing is
+// opened. One guarded definition so a patched header and a patched source can share a translation unit.
+#ifndef WEBKIT_DIAGNOSTIC_TRACE_FILE
+#define WEBKIT_DIAGNOSTIC_TRACE_FILE
+inline FILE* diagnosticTraceFile(const char* topic)
+{
+    static const char* directory = getenv("WEBKIT_TRACE_DIR");
+    if (!directory || !*directory)
+        return nullptr;
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/%s.txt", directory, topic);
+    return fopen(path, "a");
+}
+#endif
+
 #include "WCScene.h"
 
 #if USE(GRAPHICS_LAYER_WC)
@@ -93,7 +113,7 @@ struct FrameHistogram {
             if (sample > 10.0)
                 overBudget++;
         }
-        if (FILE* file = fopen("M:/logs/frames.txt", "a")) {
+        if (FILE* file = diagnosticTraceFile("frames")) {
             fprintf(file, "n=%zu total p50=%.2f p90=%.2f | paint p50=%.2f p99=%.2f | gpu p50=%.2f p99=%.2f | swap p50=%.2f p90=%.2f max=%.2f | accel=%d | over10ms=%zu\n",
                 samples.size(), at(samples, 0.50), at(samples, 0.90),
                 at(paintSamples, 0.50), at(paintSamples, 0.99),
@@ -115,7 +135,7 @@ static void sceneRepaintLog(const char* format, ...)
     static const auto start = MonotonicTime::now();
     va_list args;
     va_start(args, format);
-    if (FILE* file = fopen("M:/logs/scene-repaints.txt", "a")) {
+    if (FILE* file = diagnosticTraceFile("scene-repaints")) {
         fprintf(file, "t=%.3f ", (MonotonicTime::now() - start).seconds());
         vfprintf(file, format, args);
         fclose(file);
@@ -263,7 +283,7 @@ void WCScene::startPresentTick()
                     if (++m_presentTickStalls >= 3) {
                         m_presentTickTest = false;
                         m_presentTickRunning = false;
-                        if (FILE* file = fopen("M:/logs/scene-repaints.txt", "a")) {
+                        if (FILE* file = diagnosticTraceFile("scene-repaints")) {
                             fprintf(file, "present tick parked after %u stalled paints\n", m_presentTickStalls.load());
                             fclose(file);
                         }
@@ -329,7 +349,7 @@ void WCScene::scheduleRepaint()
     static unsigned s_scheduleCalls = 0;
     ++s_scheduleCalls;
     if (s_scheduleCalls <= 10 || !(s_scheduleCalls % 60)) {
-        if (FILE* file = fopen("M:/logs/scene-repaints.txt", "a")) {
+        if (FILE* file = diagnosticTraceFile("scene-repaints")) {
             fprintf(file, "schedule n=%u hasFrameState=%d tickTest=%d tickRunning=%d pending=%d\n",
                 s_scheduleCalls, m_hasFrameState ? 1 : 0, m_presentTickTest ? 1 : 0,
                 m_presentTickRunning.load() ? 1 : 0, m_presentPending.load() ? 1 : 0);
@@ -426,7 +446,7 @@ void WCScene::repaintLastFrame()
                     if (interval > 15.0)
                         over16++;
                 }
-                if (FILE* file = fopen("M:/logs/tick-intervals.txt", "a")) {
+                if (FILE* file = diagnosticTraceFile("tick-intervals")) {
                     fprintf(file, "tick presents intervals p50=%.2f p90=%.2f min=%.2f max=%.2f over16=%u\n", at(0.50), at(0.90), s_intervals.first(), s_intervals.last(), over16);
                     fclose(file);
                 }
@@ -494,7 +514,7 @@ void WCScene::repaintLastFrame()
             double panelHz = 0;
             primaryDisplayInfo(panelSize, panelHz);
             static const char* panelLabel = getenv("WEBKIT_PRESENT_PANEL");
-            if (FILE* file = fopen("M:/logs/scene-repaints.txt", "a")) {
+            if (FILE* file = diagnosticTraceFile("scene-repaints")) {
                 fprintf(file, "present n=%u rate=%.1f/s interval=%d panel=%s(box) %dx%d @%.0f hz | req=%u dropped=%u ran=%u | updates=%u %.1f/%.1f/%.1f ms total/max/last | dispatch=%u %.1f/%.1f ms avg/max | ctx=%.1f/%.1f rest=%.1f/%.1f ms avg/max | split rel=%.1f lyr=%.1f pnt=%.1f swp=%.1f tail=%.1f ms avg | splitmax rel=%.1f lyr=%.1f pnt=%.1f swp=%.1f tail=%.1f ms | total p50=%.2f p90=%.2f | paint p50=%.2f | swap p50=%.2f p90=%.2f max=%.2f\n",
                     static_cast<unsigned>(s_repaintCount), presentsPerSecond, m_context->swapInterval(),
                     panelLabel ? panelLabel : "primary", panelSize.width(), panelSize.height(), panelHz,
@@ -700,7 +720,7 @@ std::optional<UpdateInfo> WCScene::update(WCUpdateInfo&& update)
         if (layerUpdate.changes & WCLayerChange::PlatformLayer) {
             if (!layerUpdate.platformLayer.hasLayer) {
                 if (layer->contentBuffer) {
-                    if (FILE* file = fopen("M:/logs/scene-repaints.txt", "a")) {
+                    if (FILE* file = diagnosticTraceFile("scene-repaints")) {
                         fprintf(file, "scene detach layer=%p\n", static_cast<void*>(layer));
                         fclose(file);
                     }
@@ -714,7 +734,7 @@ std::optional<UpdateInfo> WCScene::update(WCUpdateInfo&& update)
                 for (auto identifier : layerUpdate.platformLayer.identifiers)
                     contentBuffer = WCContentBufferManager::singleton().releaseContentBufferIdentifier(m_webProcessIdentifier, identifier);
                 if (contentBuffer) {
-                    if (FILE* file = fopen("M:/logs/scene-repaints.txt", "a")) {
+                    if (FILE* file = diagnosticTraceFile("scene-repaints")) {
                         fprintf(file, "scene attach layer=%p id=%llu size=%dx%d\n", static_cast<void*>(layer),
                             contentBuffer->identifier().toUInt64(),
                             static_cast<int>(layer->texmapLayer.size().width()), static_cast<int>(layer->texmapLayer.size().height()));

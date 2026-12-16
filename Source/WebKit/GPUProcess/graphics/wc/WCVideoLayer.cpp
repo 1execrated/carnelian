@@ -15,6 +15,26 @@
  */
 
 #include "config.h"
+#include <cstdio>
+#include <cstdlib>
+
+// Diagnostic traces are opt-in. They used to write to a fixed M:/logs path on every one of these code paths, which
+// is an absolute path a user machine does not have, unbacked file growth, and on the frame and video paths real I/O
+// in the hot loop. Set WEBKIT_TRACE_DIR to a directory to get them; without it nothing is written and nothing is
+// opened. One guarded definition so a patched header and a patched source can share a translation unit.
+#ifndef WEBKIT_DIAGNOSTIC_TRACE_FILE
+#define WEBKIT_DIAGNOSTIC_TRACE_FILE
+inline FILE* diagnosticTraceFile(const char* topic)
+{
+    static const char* directory = getenv("WEBKIT_TRACE_DIR");
+    if (!directory || !*directory)
+        return nullptr;
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/%s.txt", directory, topic);
+    return fopen(path, "a");
+}
+#endif
+
 #include "WCVideoLayer.h"
 
 #if USE(GRAPHICS_LAYER_WC) && USE(GSTREAMER)
@@ -31,8 +51,6 @@
 #include <gst/gst.h>
 #include <gst/video/video.h>
 #include <algorithm>
-#include <cstdio>
-#include <cstdlib>
 #include <wtf/MonotonicTime.h>
 #include <wtf/Scope.h>
 #include <wtf/TZoneMallocInlines.h>
@@ -57,7 +75,7 @@ static void externalSourceLog(const char* format, ...)
     static const auto start = MonotonicTime::now();
     va_list args;
     va_start(args, format);
-    if (FILE* file = fopen("M:/logs/wc-video-layer.txt", "a")) {
+    if (FILE* file = diagnosticTraceFile("wc-video-layer")) {
         fprintf(file, "t=%.3f ", (MonotonicTime::now() - start).seconds());
         vfprintf(file, format, args);
         fclose(file);
@@ -727,7 +745,7 @@ void WCVideoLayer::setExternalTexture(uint64_t sharedHandle, const WebCore::IntS
     if (auto* layerClient = client())
         layerClient->setPlatformLayerNeedsDisplay();
     if (!impl.externalMode) {
-        if (FILE* file = fopen("M:/logs/wc-video-layer.txt", "a")) {
+        if (FILE* file = diagnosticTraceFile("wc-video-layer")) {
             fprintf(file, "external source arrives handle=%llu size=%dx%d seq=%u\n", static_cast<unsigned long long>(sharedHandle), size.width(), size.height(), sequence);
             fclose(file);
         }
@@ -1190,7 +1208,7 @@ void WCVideoLayer::paintToTextureMapper(WebCore::TextureMapper& textureMapper, c
                 }
                 return impl.copyGapBins.size() - 1;
             };
-            if (FILE* file = fopen("M:/logs/wc-video-layer.txt", "a")) {
+            if (FILE* file = diagnosticTraceFile("wc-video-layer")) {
                 fprintf(file, "external frames=%u seq=%u copy p50=%.2f p99=%.2f | gap p50=%u p99=%u max=%.1f over25=%u/%u | keyedmutex=%s | reads-to-cpu=0\n",
                     m_copyCount, impl.externalSequence, at(copyTimes, 0.50), at(copyTimes, 0.99),
                     gapAt(0.50), gapAt(0.99), impl.copyGapMax, impl.copyGapOver25, impl.copyGapCount,
@@ -1260,7 +1278,7 @@ void WCVideoLayer::paintToTextureMapper(WebCore::TextureMapper& textureMapper, c
             auto sampleAt = [](Vector<double>& values, double p) {
                 return values[std::min(values.size() - 1, static_cast<size_t>(p * values.size()))];
             };
-            if (FILE* file = fopen("M:/logs/wc-video-layer-gpu.txt", "a")) {
+            if (FILE* file = diagnosticTraceFile("wc-video-layer-gpu")) {
                 fprintf(file, "frames=%u copygpu p50=%.2f p99=%.2f | drawgpu p50=%.2f p99=%.2f | reads-to-cpu=0\n",
                     m_copyCount, sampleAt(copyGpu, 0.50), sampleAt(copyGpu, 0.99),
                     sampleAt(drawGpu, 0.50), sampleAt(drawGpu, 0.99));
@@ -1276,7 +1294,7 @@ void WCVideoLayer::paintToTextureMapper(WebCore::TextureMapper& textureMapper, c
         auto at = [](Vector<double>& values, double p) {
             return values[std::min(values.size() - 1, static_cast<size_t>(p * values.size()))];
         };
-        if (FILE* file = fopen("M:/logs/wc-video-layer.txt", "a")) {
+        if (FILE* file = diagnosticTraceFile("wc-video-layer")) {
             fprintf(file, "frames=%u copy p50=%.2f p99=%.2f | bind p50=%.2f p99=%.2f | reads-to-cpu=0\n",
                 m_copyCount,
                 at(copyTimes, 0.50), at(copyTimes, 0.99),

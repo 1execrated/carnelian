@@ -27,6 +27,26 @@
  */
 
 #include "config.h"
+#include <cstdio>
+#include <cstdlib>
+
+// Diagnostic traces are opt-in. They used to write to a fixed M:/logs path on every one of these code paths, which
+// is an absolute path a user machine does not have, unbacked file growth, and on the frame and video paths real I/O
+// in the hot loop. Set WEBKIT_TRACE_DIR to a directory to get them; without it nothing is written and nothing is
+// opened. One guarded definition so a patched header and a patched source can share a translation unit.
+#ifndef WEBKIT_DIAGNOSTIC_TRACE_FILE
+#define WEBKIT_DIAGNOSTIC_TRACE_FILE
+inline FILE* diagnosticTraceFile(const char* topic)
+{
+    static const char* directory = getenv("WEBKIT_TRACE_DIR");
+    if (!directory || !*directory)
+        return nullptr;
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/%s.txt", directory, topic);
+    return fopen(path, "a");
+}
+#endif
+
 #include "DrawingAreaProxyWC.h"
 
 #if USE(GRAPHICS_LAYER_WC)
@@ -90,7 +110,7 @@ void DrawingAreaProxyWC::update(uint64_t backingStoreStateID, UpdateInfo&& updat
     // arriving. the count here and the count in the web process say which.
     static unsigned s_updatesReceived = 0;
     if (++s_updatesReceived <= 20 || !(s_updatesReceived % 30)) {
-        if (FILE* file = fopen("M:/logs/scene-ack.txt", "a")) {
+        if (FILE* file = diagnosticTraceFile("scene-ack")) {
             fprintf(file, "ui update recv=%u stateID=%llu current=%llu\n", s_updatesReceived,
                 static_cast<unsigned long long>(backingStoreStateID), static_cast<unsigned long long>(m_currentBackingStoreStateID));
             fclose(file);

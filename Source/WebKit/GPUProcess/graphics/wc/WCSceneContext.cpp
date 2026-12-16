@@ -24,11 +24,29 @@
  */
 
 #include "config.h"
+#include <cstdio>
+#include <cstdlib>
+
+// Diagnostic traces are opt-in. They used to write to a fixed M:/logs path on every one of these code paths, which
+// is an absolute path a user machine does not have, unbacked file growth, and on the frame and video paths real I/O
+// in the hot loop. Set WEBKIT_TRACE_DIR to a directory to get them; without it nothing is written and nothing is
+// opened. One guarded definition so a patched header and a patched source can share a translation unit.
+#ifndef WEBKIT_DIAGNOSTIC_TRACE_FILE
+#define WEBKIT_DIAGNOSTIC_TRACE_FILE
+inline FILE* diagnosticTraceFile(const char* topic)
+{
+    static const char* directory = getenv("WEBKIT_TRACE_DIR");
+    if (!directory || !*directory)
+        return nullptr;
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/%s.txt", directory, topic);
+    return fopen(path, "a");
+}
+#endif
+
 
 #include <EGL/egl.h>
 #include <cstdarg>
-#include <cstdio>
-#include <cstdlib>
 #include <process.h>
 #include "WCSceneContext.h"
 
@@ -48,7 +66,7 @@ WTF_MAKE_TZONE_ALLOCATED_IMPL(WCSceneContext);
 // all used to print the same default 1.
 static void swapIntervalLog(const char* message)
 {
-    if (FILE* file = fopen("M:/logs/scene-repaints.txt", "a")) {
+    if (FILE* file = diagnosticTraceFile("scene-repaints")) {
         fprintf(file, "%s", message);
         fclose(file);
     }

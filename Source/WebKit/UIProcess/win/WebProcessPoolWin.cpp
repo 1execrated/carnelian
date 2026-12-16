@@ -25,6 +25,26 @@
  */
 
 #include "config.h"
+#include <cstdio>
+#include <cstdlib>
+
+// Diagnostic traces are opt-in. They used to write to a fixed M:/logs path on every one of these code paths, which
+// is an absolute path a user machine does not have, unbacked file growth, and on the frame and video paths real I/O
+// in the hot loop. Set WEBKIT_TRACE_DIR to a directory to get them; without it nothing is written and nothing is
+// opened. One guarded definition so a patched header and a patched source can share a translation unit.
+#ifndef WEBKIT_DIAGNOSTIC_TRACE_FILE
+#define WEBKIT_DIAGNOSTIC_TRACE_FILE
+inline FILE* diagnosticTraceFile(const char* topic)
+{
+    static const char* directory = getenv("WEBKIT_TRACE_DIR");
+    if (!directory || !*directory)
+        return nullptr;
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/%s.txt", directory, topic);
+    return fopen(path, "a");
+}
+#endif
+
 #include "WebPageProxy.h"
 #include "WebProcessPool.h"
 #include "ProcessMemoryAccount.h"
@@ -149,7 +169,7 @@ void WebProcessPool::platformInitialize(NeedsGlobalStaticInitialization)
         }
         // the decision goes in the same file as every other ui side failure, so a gate can read whether the ladder
         // ran or whether the browser chose to do nothing and said so.
-        if (FILE* file = fopen("M:/logs/ui-errors.txt", "a")) {
+        if (FILE* file = diagnosticTraceFile("ui-errors")) {
             SYSTEMTIME now;
             GetLocalTime(&now);
             fprintf(file, "%02u:%02u:%02u.%03u memory policy: tapped=%u skippedVisible=%u suspended=%u%s%s\n",

@@ -24,6 +24,26 @@
  */
 
 #include "config.h"
+#include <cstdio>
+#include <cstdlib>
+
+// Diagnostic traces are opt-in. They used to write to a fixed M:/logs path on every one of these code paths, which
+// is an absolute path a user machine does not have, unbacked file growth, and on the frame and video paths real I/O
+// in the hot loop. Set WEBKIT_TRACE_DIR to a directory to get them; without it nothing is written and nothing is
+// opened. One guarded definition so a patched header and a patched source can share a translation unit.
+#ifndef WEBKIT_DIAGNOSTIC_TRACE_FILE
+#define WEBKIT_DIAGNOSTIC_TRACE_FILE
+inline FILE* diagnosticTraceFile(const char* topic)
+{
+    static const char* directory = getenv("WEBKIT_TRACE_DIR");
+    if (!directory || !*directory)
+        return nullptr;
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/%s.txt", directory, topic);
+    return fopen(path, "a");
+}
+#endif
+
 #include "DrawingAreaWC.h"
 
 #if USE(GRAPHICS_LAYER_WC)
@@ -211,7 +231,7 @@ void DrawingAreaWC::triggerRenderingUpdate()
     static unsigned s_triggerCalls = 0;
     ++s_triggerCalls;
     if (s_triggerCalls <= 20 || !(s_triggerCalls % 30)) {
-        if (FILE* file = fopen("M:/logs/scene-repaints.txt", "a")) {
+        if (FILE* file = diagnosticTraceFile("scene-repaints")) {
             fprintf(file, "trigger %u suspended=%d waitDidUpdate=%d deferred=%d\n", s_triggerCalls,
                 m_isRenderingSuspended ? 1 : 0, m_waitDidUpdate ? 1 : 0, m_hasDeferredRenderingUpdate ? 1 : 0);
             fclose(file);
@@ -310,7 +330,7 @@ void DrawingAreaWC::sendUpdateAC()
                         ASSERT(willCallDisplayDidRefresh);
                         static unsigned s_updatesSent = 0;
                         if (++s_updatesSent <= 20 || !(s_updatesSent % 30)) {
-                            if (FILE* file = fopen("M:/logs/scene-ack.txt", "a")) {
+                            if (FILE* file = diagnosticTraceFile("scene-ack")) {
                                 fprintf(file, "web update sent=%u stateID=%llu\n", s_updatesSent,
                                     static_cast<unsigned long long>(m_backingStoreStateID));
                                 fclose(file);
@@ -440,7 +460,7 @@ void DrawingAreaWC::displayDidRefresh(MonotonicTime)
     static unsigned s_didRefreshCalls = 0;
     ++s_didRefreshCalls;
     if (!(s_didRefreshCalls % 30)) {
-        if (FILE* file = fopen("M:/logs/scene-repaints.txt", "a")) {
+        if (FILE* file = diagnosticTraceFile("scene-repaints")) {
             fprintf(file, "didRefresh %u\n", s_didRefreshCalls);
             fclose(file);
         }

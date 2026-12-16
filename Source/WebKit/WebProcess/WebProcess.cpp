@@ -24,6 +24,26 @@
  */
 
 #include "config.h"
+#include <cstdio>
+#include <cstdlib>
+
+// Diagnostic traces are opt-in. They used to write to a fixed M:/logs path on every one of these code paths, which
+// is an absolute path a user machine does not have, unbacked file growth, and on the frame and video paths real I/O
+// in the hot loop. Set WEBKIT_TRACE_DIR to a directory to get them; without it nothing is written and nothing is
+// opened. One guarded definition so a patched header and a patched source can share a translation unit.
+#ifndef WEBKIT_DIAGNOSTIC_TRACE_FILE
+#define WEBKIT_DIAGNOSTIC_TRACE_FILE
+inline FILE* diagnosticTraceFile(const char* topic)
+{
+    static const char* directory = getenv("WEBKIT_TRACE_DIR");
+    if (!directory || !*directory)
+        return nullptr;
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/%s.txt", directory, topic);
+    return fopen(path, "a");
+}
+#endif
+
 #include "WebProcess.h"
 
 #include <cstdio>
@@ -1976,7 +1996,7 @@ void WebProcess::releaseMemory(CompletionHandler<void()>&& completionHandler)
     MemoryPressureHandler::singleton().releaseMemory(visiblePages ? Critical::No : Critical::Yes, Synchronous::Yes);
 #if PLATFORM(WIN)
     size_t privateAfterMB = WTF::memoryFootprint() / (1024 * 1024);
-    if (FILE* file = fopen("M:/logs/mp-errors.txt", "a")) {
+    if (FILE* file = diagnosticTraceFile("mp-errors")) {
         static const auto releaseStart = WTF::MonotonicTime::now();
         fprintf(file, "[%.3f] ws-release arrived pages=%u visible=%u background=%u privateMB=%zu afterMB=%zu freed=%zd\n",
             (WTF::MonotonicTime::now() - releaseStart).seconds(), m_pageMap.size(), visiblePages, backgroundPages, privateBeforeMB, privateAfterMB,

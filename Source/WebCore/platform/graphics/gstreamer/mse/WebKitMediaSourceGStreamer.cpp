@@ -22,6 +22,26 @@
  */
 
 #include "config.h"
+#include <cstdio>
+#include <cstdlib>
+
+// Diagnostic traces are opt-in. They used to write to a fixed M:/logs path on every one of these code paths, which
+// is an absolute path a user machine does not have, unbacked file growth, and on the frame and video paths real I/O
+// in the hot loop. Set WEBKIT_TRACE_DIR to a directory to get them; without it nothing is written and nothing is
+// opened. One guarded definition so a patched header and a patched source can share a translation unit.
+#ifndef WEBKIT_DIAGNOSTIC_TRACE_FILE
+#define WEBKIT_DIAGNOSTIC_TRACE_FILE
+inline FILE* diagnosticTraceFile(const char* topic)
+{
+    static const char* directory = getenv("WEBKIT_TRACE_DIR");
+    if (!directory || !*directory)
+        return nullptr;
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/%s.txt", directory, topic);
+    return fopen(path, "a");
+}
+#endif
+
 #include "WebKitMediaSourceGStreamer.h"
 
 #if ENABLE(VIDEO) && ENABLE(MEDIA_SOURCE) && USE(GSTREAMER)
@@ -658,7 +678,7 @@ static void webKitMediaSrcLoop(void* userData)
                 GST_ELEMENT_ERROR(stream->source, CORE, PAD, ("Failed to push buffer"), ("gst_pad_push() returned %s", gst_flow_get_name(result)));
             // the error names the source that gave up, not the element that refused the buffer, and the pad
             // that refused is the only thing that says which side of the pipeline died.
-            if (FILE* file = fopen("M:/logs/mp-errors.txt", "a")) {
+            if (FILE* file = diagnosticTraceFile("mp-errors")) {
                 auto* peerPad = gst_pad_get_peer(pad);
                 auto* peerParent = peerPad ? GST_PAD_PARENT(peerPad) : nullptr;
                 fprintf(file, "push refused flow=%s pad=%s peer=%s peerParent=%s\n",

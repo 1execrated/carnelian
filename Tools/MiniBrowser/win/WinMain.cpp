@@ -29,6 +29,24 @@
 #pragma warning(disable: 4091)
 
 #include "stdafx.h"
+#include <cstdio>
+#include <cstdlib>
+
+// Diagnostic traces are opt-in, the same rule the engine follows: nothing is written unless WEBKIT_TRACE_DIR names a
+// directory. This used to open a fixed M:/logs path from the test browser's own error paths.
+#ifndef WEBKIT_DIAGNOSTIC_TRACE_FILE
+#define WEBKIT_DIAGNOSTIC_TRACE_FILE
+inline FILE* diagnosticTraceFile(const char* topic)
+{
+    static const char* directory = getenv("WEBKIT_TRACE_DIR");
+    if (!directory || !*directory)
+        return nullptr;
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/%s.txt", directory, topic);
+    return fopen(path, "a");
+}
+#endif
+
 #include "Common.h"
 #include "MiniBrowserLibResource.h"
 #include "WebKitBrowserWindow.h"
@@ -58,7 +76,7 @@ static void writeStartupBanner()
     swprintf_s(plugins, L"%s\\..\\lib\\gstreamer-1.0", exeDir);
     bool pluginsStaged = GetFileAttributesW(plugins) != INVALID_FILE_ATTRIBUTES;
 
-    if (FILE* file = fopen("M:/logs/ui-errors.txt", "a")) {
+    if (FILE* file = diagnosticTraceFile("ui-errors")) {
         SYSTEMTIME now;
         GetLocalTime(&now);
         fprintf(file, "%02u:%02u:%02u.%03u browser started pid=%lu\n", now.wHour, now.wMinute, now.wSecond,

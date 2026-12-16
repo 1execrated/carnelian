@@ -15,6 +15,26 @@
  */
 
 #include "config.h"
+#include <cstdio>
+#include <cstdlib>
+
+// Diagnostic traces are opt-in. They used to write to a fixed M:/logs path on every one of these code paths, which
+// is an absolute path a user machine does not have, unbacked file growth, and on the frame and video paths real I/O
+// in the hot loop. Set WEBKIT_TRACE_DIR to a directory to get them; without it nothing is written and nothing is
+// opened. One guarded definition so a patched header and a patched source can share a translation unit.
+#ifndef WEBKIT_DIAGNOSTIC_TRACE_FILE
+#define WEBKIT_DIAGNOSTIC_TRACE_FILE
+inline FILE* diagnosticTraceFile(const char* topic)
+{
+    static const char* directory = getenv("WEBKIT_TRACE_DIR");
+    if (!directory || !*directory)
+        return nullptr;
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/%s.txt", directory, topic);
+    return fopen(path, "a");
+}
+#endif
+
 
 #include <array>
 #include "ProcessMemoryAccount.h"
@@ -23,8 +43,6 @@
 
 #include <atomic>
 #include <cerrno>
-#include <cstdio>
-#include <cstdlib>
 #include <windows.h>
 #include <psapi.h>
 #include <tlhelp32.h>
@@ -225,7 +243,7 @@ public:
             if (!file) {
                 static int failures = 0;
                 if (failures++ < 5) {
-                    if (FILE* diag = fopen("M:/logs/ui-errors.txt", "a")) {
+                    if (FILE* diag = diagnosticTraceFile("ui-errors")) {
                         fprintf(diag, "memory account: sample cannot open %s errno=%d\n", reinterpret_cast<const char*>(logPath.data()), errno);
                         fclose(diag);
                     }
@@ -339,7 +357,7 @@ void ProcessMemoryAccount::startIfEnabled(ProcessIdentityProvider&& provider, Pr
     auto* logSetting = getenv("WEBKIT_PROCESS_MEMORY_LOG");
     // a sampler that silently declines to start is indistinguishable from one that starts and finds nothing,
     // and that cost an afternoon: youtube never produced a line while example.com did, from the same shell.
-    if (FILE* file = fopen("M:/logs/ui-errors.txt", "a")) {
+    if (FILE* file = diagnosticTraceFile("ui-errors")) {
         fprintf(file, "memory account: start log=%s limit=%s\n", logSetting && *logSetting ? logSetting : "(unset)",
             getenv("WEBKIT_PROCESS_MEMORY_LIMIT_MB") ? getenv("WEBKIT_PROCESS_MEMORY_LIMIT_MB") : "(unset)");
         fprintf(file, " thread=%lu main=%d\n", (unsigned long)GetCurrentThreadId(), isMainThread());

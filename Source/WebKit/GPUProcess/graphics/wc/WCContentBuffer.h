@@ -28,6 +28,26 @@
 #if USE(GRAPHICS_LAYER_WC)
 
 #include "WCContentBufferIdentifier.h"
+#include <cstdio>
+#include <cstdlib>
+
+// Diagnostic traces are opt-in. They used to write to a fixed M:/logs path on every one of these code paths, which
+// is an absolute path a user machine does not have, unbacked file growth, and on the frame and video paths real I/O
+// in the hot loop. Set WEBKIT_TRACE_DIR to a directory to get them; without it nothing is written and nothing is
+// opened. One guarded definition so a patched header and a patched source can share a translation unit.
+#ifndef WEBKIT_DIAGNOSTIC_TRACE_FILE
+#define WEBKIT_DIAGNOSTIC_TRACE_FILE
+inline FILE* diagnosticTraceFile(const char* topic)
+{
+    static const char* directory = getenv("WEBKIT_TRACE_DIR");
+    if (!directory || !*directory)
+        return nullptr;
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/%s.txt", directory, topic);
+    return fopen(path, "a");
+}
+#endif
+
 #include "WCContentBufferManager.h"
 #include <WebCore/ProcessIdentifier.h>
 #include <WebCore/TextureMapperPlatformLayer.h>
@@ -50,7 +70,7 @@ public:
         , m_platformLayer(platformLayer)
     {
         m_platformLayer->setClient(this);
-        if (FILE* file = fopen("M:/logs/scene-repaints.txt", "a")) {
+        if (FILE* file = diagnosticTraceFile("scene-repaints")) {
             fprintf(file, "buffer ctor buffer=%p platformLayer=%p id=%llu\n", static_cast<void*>(this),
                 static_cast<void*>(m_platformLayer), identifier().toUInt64());
             fclose(file);
@@ -59,7 +79,7 @@ public:
 
     ~WCContentBuffer()
     {
-        if (FILE* file = fopen("M:/logs/scene-repaints.txt", "a")) {
+        if (FILE* file = diagnosticTraceFile("scene-repaints")) {
             fprintf(file, "buffer dtor buffer=%p platformLayer=%p id=%llu\n", static_cast<void*>(this),
                 static_cast<void*>(m_platformLayer), identifier().toUInt64());
             fclose(file);
@@ -103,7 +123,7 @@ private:
         if (!m_client)
             ++s_needsDisplayDropped;
         if (s_needsDisplayCalls <= 10 || !(s_needsDisplayCalls % 60)) {
-            if (FILE* file = fopen("M:/logs/scene-repaints.txt", "a")) {
+            if (FILE* file = diagnosticTraceFile("scene-repaints")) {
                 fprintf(file, "needsDisplay n=%u dropped=%u attached=%d\n",
                     s_needsDisplayCalls, s_needsDisplayDropped, m_client ? 1 : 0);
                 fclose(file);

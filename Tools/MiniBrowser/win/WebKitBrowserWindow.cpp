@@ -23,6 +23,24 @@
  * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 #include "stdafx.h"
+#include <cstdio>
+#include <cstdlib>
+
+// Diagnostic traces are opt-in, the same rule the engine follows: nothing is written unless WEBKIT_TRACE_DIR names a
+// directory. This used to open a fixed M:/logs path from the test browser's own error paths.
+#ifndef WEBKIT_DIAGNOSTIC_TRACE_FILE
+#define WEBKIT_DIAGNOSTIC_TRACE_FILE
+inline FILE* diagnosticTraceFile(const char* topic)
+{
+    static const char* directory = getenv("WEBKIT_TRACE_DIR");
+    if (!directory || !*directory)
+        return nullptr;
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/%s.txt", directory, topic);
+    return fopen(path, "a");
+}
+#endif
+
 #include "WebKitBrowserWindow.h"
 
 #include "Common.h"
@@ -556,7 +574,7 @@ static void uiErrorLog(const char* format, ...)
 {
     va_list args;
     va_start(args, format);
-    if (FILE* file = fopen("M:/logs/ui-errors.txt", "a")) {
+    if (FILE* file = diagnosticTraceFile("ui-errors")) {
         SYSTEMTIME now;
         GetLocalTime(&now);
         fprintf(file, "%02u:%02u:%02u.%03u ", now.wHour, now.wMinute, now.wSecond, now.wMilliseconds);

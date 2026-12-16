@@ -27,6 +27,26 @@
  */
 
 #include "config.h"
+#include <cstdio>
+#include <cstdlib>
+
+// Diagnostic traces are opt-in. They used to write to a fixed M:/logs path on every one of these code paths, which
+// is an absolute path a user machine does not have, unbacked file growth, and on the frame and video paths real I/O
+// in the hot loop. Set WEBKIT_TRACE_DIR to a directory to get them; without it nothing is written and nothing is
+// opened. One guarded definition so a patched header and a patched source can share a translation unit.
+#ifndef WEBKIT_DIAGNOSTIC_TRACE_FILE
+#define WEBKIT_DIAGNOSTIC_TRACE_FILE
+inline FILE* diagnosticTraceFile(const char* topic)
+{
+    static const char* directory = getenv("WEBKIT_TRACE_DIR");
+    if (!directory || !*directory)
+        return nullptr;
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/%s.txt", directory, topic);
+    return fopen(path, "a");
+}
+#endif
+
 #include "VideoSinkGStreamer.h"
 
 #if ENABLE(VIDEO) && USE(GSTREAMER)
@@ -67,7 +87,7 @@ static void sinkErrorLog(const char* format, ...)
 {
     va_list args;
     va_start(args, format);
-    if (FILE* file = fopen("M:/logs/mp-errors.txt", "a")) {
+    if (FILE* file = diagnosticTraceFile("mp-errors")) {
         vfprintf(file, format, args);
         fclose(file);
     }
@@ -106,7 +126,7 @@ static void startSinkWatchdog()
         Thread::create("SinkWatchdog"_s, [] {
             for (;;) {
                 sleep(1_s);
-                if (FILE* file = fopen("M:/logs/loop-watchdog.txt", "a")) {
+                if (FILE* file = diagnosticTraceFile("loop-watchdog")) {
                     fprintf(file, "sink=%d pts=%llu\n", s_sinkStage.load(), static_cast<unsigned long long>(s_sinkLastPts.load()));
                     fclose(file);
                 }

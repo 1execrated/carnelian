@@ -24,6 +24,26 @@
  */
 
 #include "config.h"
+#include <cstdio>
+#include <cstdlib>
+
+// Diagnostic traces are opt-in. They used to write to a fixed M:/logs path on every one of these code paths, which
+// is an absolute path a user machine does not have, unbacked file growth, and on the frame and video paths real I/O
+// in the hot loop. Set WEBKIT_TRACE_DIR to a directory to get them; without it nothing is written and nothing is
+// opened. One guarded definition so a patched header and a patched source can share a translation unit.
+#ifndef WEBKIT_DIAGNOSTIC_TRACE_FILE
+#define WEBKIT_DIAGNOSTIC_TRACE_FILE
+inline FILE* diagnosticTraceFile(const char* topic)
+{
+    static const char* directory = getenv("WEBKIT_TRACE_DIR");
+    if (!directory || !*directory)
+        return nullptr;
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/%s.txt", directory, topic);
+    return fopen(path, "a");
+}
+#endif
+
 #include "MediaPlayerPrivateGStreamer.h"
 #include "TrackPrivateBaseGStreamer.h"
 #include <optional>
@@ -210,7 +230,7 @@ static void startLoopWatchdog()
             static const auto start = WTF::MonotonicTime::now();
             for (;;) {
                 sleep(1_s);
-                if (FILE* file = fopen("M:/logs/loop-watchdog.txt", "a")) {
+                if (FILE* file = diagnosticTraceFile("loop-watchdog")) {
                     fprintf(file, "t=%.1f main=%d stream=%d pushes=%u pipeline=%d pending=%d mainhb=%u dispatch=%u dispatchUs=%llu qstage=%d\n",
                         (WTF::MonotonicTime::now() - start).seconds(),
                         s_loopWatchdogMainStage.load(), s_loopWatchdogStreamStage.load(),
@@ -2923,7 +2943,7 @@ void MediaPlayerPrivateGStreamer::handleMessage(GstMessage* message)
         // every bus error, before the suppression below can hide it, with the element that raised it and the
         // gst debug string that says why. a5: an error has to have an owner and a reason that a run reads
         // without a debug build or an environment variable.
-        if (FILE* file = fopen("M:/logs/mp-errors.txt", "a")) {
+        if (FILE* file = diagnosticTraceFile("mp-errors")) {
             fprintf(file, "bus error domain=%u code=%d suppressed=%d from=%s message=%s debug=%s\n",
                 err->domain, err->code, (m_shouldResetPipeline || m_didErrorOccur) ? 1 : 0,
                 GST_OBJECT_NAME(GST_MESSAGE_SRC(message)), err->message ? err->message : "(none)",
@@ -4983,7 +5003,7 @@ void MediaPlayerPrivateGStreamer::seekLog(const char* format, ...)
         return;
     va_list args;
     va_start(args, format);
-    if (FILE* file = fopen("M:/logs/seek-log.txt", "a")) {
+    if (FILE* file = diagnosticTraceFile("seek-log")) {
         vfprintf(file, format, args);
         fclose(file);
     }
@@ -5294,7 +5314,7 @@ static void mpStage2Log(const char* format, ...)
 {
     va_list args;
     va_start(args, format);
-    if (FILE* file = fopen("M:/logs/mp-errors.txt", "a")) {
+    if (FILE* file = diagnosticTraceFile("mp-errors")) {
         vfprintf(file, format, args);
         fclose(file);
     }
@@ -5308,7 +5328,7 @@ static void stage2BridgeLog(const char* format, ...)
     static const auto start = WTF::MonotonicTime::now();
     va_list args;
     va_start(args, format);
-    if (FILE* file = fopen("M:/logs/stage2-bridge.txt", "a")) {
+    if (FILE* file = diagnosticTraceFile("stage2-bridge")) {
         fprintf(file, "t=%.3f ", (WTF::MonotonicTime::now() - start).seconds());
         vfprintf(file, format, args);
         fclose(file);
@@ -5860,7 +5880,7 @@ GstElement* MediaPlayerPrivateGStreamer::createVideoSink()
             if (getenv("WEBKIT_STAGE3_LOW_LATENESS"))
                 maxLateness = 16666667;
             g_object_set(sink.get(), "max-lateness", maxLateness, nullptr);
-            if (FILE* file = fopen("M:/logs/stage3-lateness.txt", "a")) {
+            if (FILE* file = diagnosticTraceFile("stage3-lateness")) {
                 fprintf(file, "max-lateness %llu ns\n", static_cast<unsigned long long>(maxLateness));
                 fclose(file);
             }

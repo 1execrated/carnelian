@@ -15,6 +15,26 @@
  */
 
 #include "config.h"
+#include <cstdio>
+#include <cstdlib>
+
+// Diagnostic traces are opt-in. They used to write to a fixed M:/logs path on every one of these code paths, which
+// is an absolute path a user machine does not have, unbacked file growth, and on the frame and video paths real I/O
+// in the hot loop. Set WEBKIT_TRACE_DIR to a directory to get them; without it nothing is written and nothing is
+// opened. One guarded definition so a patched header and a patched source can share a translation unit.
+#ifndef WEBKIT_DIAGNOSTIC_TRACE_FILE
+#define WEBKIT_DIAGNOSTIC_TRACE_FILE
+inline FILE* diagnosticTraceFile(const char* topic)
+{
+    static const char* directory = getenv("WEBKIT_TRACE_DIR");
+    if (!directory || !*directory)
+        return nullptr;
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/%s.txt", directory, topic);
+    return fopen(path, "a");
+}
+#endif
+
 #include "WCVideoLayerProxy.h"
 
 #if USE(GRAPHICS_LAYER_WC) && USE(GSTREAMER)
@@ -91,13 +111,13 @@ void WCVideoLayerProxy::updateVideoFrame(uint64_t sharedHandle, const WebCore::I
     // the count that separates the two halves: this line says how many frames left the web process, and
     // setExternal in the gpu process says how many arrived. anything between them is the message.
     if (announcements <= 10 || !(announcements % 60)) {
-        if (FILE* file = fopen("M:/logs/scene-ack.txt", "a")) {
+        if (FILE* file = diagnosticTraceFile("scene-ack")) {
             fprintf(file, "web announce n=%u seq=%u\n", announcements, sequence);
             fclose(file);
         }
     }
     if (!(announcements % 120)) {
-        if (FILE* file = fopen("M:/logs/wc-video-layer.txt", "a")) {
+        if (FILE* file = diagnosticTraceFile("wc-video-layer")) {
             fprintf(file, "credit announced=%u credit=%u\n", sequence, paintedCredit());
             fclose(file);
         }

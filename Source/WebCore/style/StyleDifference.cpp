@@ -437,7 +437,14 @@ public:
             }
 
             if (a.nonInheritedData().surroundData.ptr() != b.nonInheritedData().surroundData.ptr()) {
-                if (a.nonInheritedData().surroundData->margin != b.nonInheritedData().surroundData->margin)
+                // A list marker keeps its computed inline margins in its own style: RenderListMarker::updateInlineMargins
+                // writes them back from the marker's text width and font metrics on every layout. Two resolutions of an
+                // unchanged marker therefore differ in exactly that margin, which would turn any paint-only style change
+                // on a list item into a full layout of the document. The margin is recomputed during the marker's own
+                // layout, and everything it is derived from (font, list style type and position, the marker text) is
+                // compared independently, so it must not force a layout.
+                bool isMarkerStylePair = a.pseudoElementType() == PseudoElementType::Marker && b.pseudoElementType() == PseudoElementType::Marker;
+                if (!isMarkerStylePair && a.nonInheritedData().surroundData->margin != b.nonInheritedData().surroundData->margin)
                     return true;
 
                 if (a.nonInheritedData().surroundData->padding != b.nonInheritedData().surroundData->padding)

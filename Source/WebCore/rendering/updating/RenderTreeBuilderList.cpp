@@ -99,16 +99,27 @@ void RenderTreeBuilder::List::updateItemMarker(RenderListItem& listItemRenderer)
         return;
     }
 
-    auto newStyle = listItemRenderer.computeMarkerStyle();
     auto markerContentEnabled = listItemRenderer.document().settings().cssMarkerContentEnabled();
-    auto markerHasContent = listMarkerHasContent(newStyle, listItemRenderer.document());
 
     // css-content-3: `content: none` on the ::marker suppresses the marker box entirely, regardless
     // of list-style-type/image. Otherwise (css-lists-3 §3.3) a non-normal `content` generates the
     // marker box even without a list-style-image/type; only suppress when there is nothing to show.
     // (Gated on the CSSMarkerContent feature; when disabled, `content` on ::marker is ignored.)
+    //
+    // Both halves of that decision read values the item's own style already carries, so decide it before
+    // computeMarkerStyle(): that call copies a whole computed style, and on a document whose list items have no
+    // marker to show - any `list-style: none` reset - the copy was made and thrown away for every item on every
+    // style pass. `content` comes from the ::marker pseudo style when there is one, and computeMarkerStyle()
+    // returns the initial `normal` either way when there is not, so reading it here is the same answer.
+    const Style::ComputedStyle* markerPseudoStyle = nullptr;
+    if (auto* element = listItemRenderer.element(); element && !is<PseudoElement>(*element))
+        markerPseudoStyle = style.pseudoElementStyle({ PseudoElementType::Marker });
+    auto markerHasContent = markerContentEnabled && markerPseudoStyle && markerPseudoStyle->content().isData();
+    auto markerSuppressesContent = markerContentEnabled && markerPseudoStyle && markerPseudoStyle->content().isNone();
+
     RefPtr styleImage = style.listStyleImage().tryStyleImage();
     auto hasListStyle = !style.listStyleType().isNone() || (styleImage && !styleImage->errorOccurred());
+<<<<<<< HEAD
     if ((markerContentEnabled && newStyle.content().isNone()) || (!markerHasContent && !hasListStyle)) {
         destroyExistingMarker();
         return;
@@ -142,6 +153,21 @@ void RenderTreeBuilder::List::updateItemMarker(RenderListItem& listItemRenderer)
         // list-style-type, the counter style it resolves to and the writing mode all decide the marker's text.
         m_builder.addListItemNeedingMarkerUpdate(listItemRenderer);
 
+=======
+    if (markerSuppressesContent || (!markerHasContent && !hasListStyle)) {
+        if (auto* marker = listItemRenderer.markerRenderer())
+            m_builder.destroy(*marker);
+        return;
+    }
+
+    auto newStyle = listItemRenderer.computeMarkerStyle();
+
+    if (auto* markerRenderer = listItemRenderer.markerRenderer()) {
+        auto contentChanged = markerRenderer->style().content() != newStyle.content();
+        // Tear down any existing generated content while the current style still permits children:
+        // setStyle below may flip canHaveChildren() to false (content: normal/none), and destroying
+        // the container afterwards would trip the detach assertion.
+>>>>>>> 201708edbb1 ([List] do not build a marker's style when the marker is suppressed anyway)
         if (contentChanged) {
             if (auto* existingContainer = markerRenderer->contentContainer())
                 m_builder.destroy(*existingContainer);

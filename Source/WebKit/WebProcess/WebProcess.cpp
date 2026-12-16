@@ -1995,12 +1995,21 @@ void WebProcess::releaseMemory(CompletionHandler<void()>&& completionHandler)
     // conservative whenever a visible page lives here, for the same reason.
     MemoryPressureHandler::singleton().releaseMemory(visiblePages ? Critical::No : Critical::Yes, Synchronous::Yes);
 #if PLATFORM(WIN)
+    // Nothing in this port returns free malloc pages to the OS: bmalloc::api::scavenge() exists and no caller in
+    // WebKit or WebCore makes one. Measured on the web process playing a 1080p60 stream, its private commitment sat
+    // in regions of 8-64 mb (343 mb of them) while the stream's queues held under 0.10 s of data - the shape of an
+    // allocator holding pages it has already freed. So a release scavenges, and the trace line prices it.
+    size_t privateAfterPagesMB = WTF::memoryFootprint() / (1024 * 1024);
+    WTF::releaseFastMallocFreeMemory();
     size_t privateAfterMB = WTF::memoryFootprint() / (1024 * 1024);
     if (FILE* file = diagnosticTraceFile("mp-errors")) {
         static const auto releaseStart = WTF::MonotonicTime::now();
         fprintf(file, "[%.3f] ws-release arrived pages=%u visible=%u background=%u privateMB=%zu afterMB=%zu freed=%zd\n",
             (WTF::MonotonicTime::now() - releaseStart).seconds(), m_pageMap.size(), visiblePages, backgroundPages, privateBeforeMB, privateAfterMB,
             static_cast<ptrdiff_t>(privateBeforeMB) - static_cast<ptrdiff_t>(privateAfterMB));
+        fprintf(file, "   of which the allocator scavenge gave back %zd mb (after pages %zu, after scavenge %zu)\n",
+            static_cast<ptrdiff_t>(privateAfterPagesMB) - static_cast<ptrdiff_t>(privateAfterMB), privateAfterPagesMB,
+            privateAfterMB);
         fclose(file);
     }
 #endif

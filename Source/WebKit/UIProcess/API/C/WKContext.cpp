@@ -593,3 +593,15 @@ void WKContextSetResourceMonitorURLsForTesting(WKContextRef contextRef, WKString
         callback(context);
 #endif
 }
+
+void WKContextHandleMemoryPressure(WKContextRef contextRef)
+{
+    if (!contextRef)
+        return;
+
+    Ref processPool = *WebKit::toImpl(contextRef);
+    // One message per live web process. Which page gives up what is the web process's call - it knows which pages are
+    // on screen - and on windows it logs the private working set before and after, so the answer is measurable.
+    for (Ref process : processPool->processes())
+        process->releaseMemory([] { });
+}

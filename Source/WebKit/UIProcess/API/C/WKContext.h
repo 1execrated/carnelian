@@ -214,6 +214,13 @@ WK_EXPORT void WKContextClearMockGamepadsForTesting(WKContextRef contextRef);
 typedef void (*WKContextSetResourceMonitorURLsFunction)(void* functionContext);
 WK_EXPORT void WKContextSetResourceMonitorURLsForTesting(WKContextRef contextRef, WKStringRef rulesText, void* context, WKContextSetResourceMonitorURLsFunction callback);
 
+// Tell the engine the embedder is over its own memory budget. The engine already reacts to system memory pressure,
+// but a browser that keeps its own budget (carnelian's is one gigabyte for the whole process tree) has to be able to
+// say so: a web process holds uncollected javascript until something asks it to let go, and on a box with plenty of
+// free ram nothing ever asks. What each page gives up is the engine's decision, not the caller's: a page that is not
+// on screen gets the critical release, the page a person is looking at gets the conservative one.
+WK_EXPORT void WKContextHandleMemoryPressure(WKContextRef contextRef);
+
 #ifdef __cplusplus
 }
 #endif

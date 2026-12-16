@@ -362,8 +362,10 @@ bool WCVideoLayer::ensureSyntheticSource()
     }
 
     const char* clip = getenv("WEBKIT_STAGE2_TEXTURE_CLIP");
-    if (!clip)
-        clip = "M:/logs/test4k60.mp4";
+    if (!clip || !*clip) {
+        WTFLogAlways("WCVideoLayer: WEBKIT_STAGE2_SYNTHETIC needs WEBKIT_STAGE2_TEXTURE_CLIP to name a clip");
+        return false;
+    }
     gchar* description = g_strdup_printf(
         "filesrc location=\"%s\" ! qtdemux ! h264parse ! d3d11h264dec ! "
         "video/x-raw(memory:D3D11Memory),format=NV12 ! "

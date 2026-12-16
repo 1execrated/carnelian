@@ -369,8 +369,17 @@ void ProcessMemoryAccount::startIfEnabled(ProcessIdentityProvider&& provider, Pr
     String path;
     if (logSetting && *logSetting) {
         path = String::fromUTF8(logSetting);
-        if (path == "1"_s)
-            path = "M:/logs/process-memory.txt"_s;
+        // a bare "1" means the usual place, which is the trace directory like every other diagnostic in the port.
+        // it used to mean a fixed path on the author's drive. with no trace directory the path stays empty, which
+        // is a supported state: the sampler still counts and still holds the ceiling, it just writes no file.
+        if (path == "1"_s) {
+            if (auto* directory = getenv("WEBKIT_TRACE_DIR"); directory && *directory) {
+                StringBuilder builder;
+                builder.append(String::fromUTF8(directory), '/', "process-memory.txt"_s);
+                path = builder.toString();
+            } else
+                path = emptyString();
+        }
     }
 
     size_t ceilingBytes = 1024u * 1024 * 1024;

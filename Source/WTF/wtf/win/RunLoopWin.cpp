@@ -61,8 +61,20 @@ static void drainGLibContext(GMainContext* context)
         g_main_context_iteration(context, FALSE);
 }
 
+// read back by the trace in RunLoop::run(), per thread because a run loop is per thread
+static thread_local gint t_glibTimeout;
+static thread_local gint t_glibFdCount;
+
+// a real glib fd source can deliver at any moment, so poll it at the old 10 ms; glib's own wakeup
+// pipe on its own only carries a source posted from another thread, where 50 ms is still immediate
+// to a person and is twenty times fewer idle wakes
+static constexpr DWORD kGLibPollWithSources = 10;
+static constexpr DWORD kGLibPollWakeupOnly = 50;
+
 static DWORD glibWaitTimeout(GMainContext* context, DWORD webkitTimeout)
 {
+    t_glibTimeout = -2;
+    t_glibFdCount = -2;
     if (!context)
         return webkitTimeout;
 
@@ -70,11 +82,25 @@ static DWORD glibWaitTimeout(GMainContext* context, DWORD webkitTimeout)
     g_main_context_prepare(context, &maxPriority);
     gint glibTimeout = -1;
     gint fdCount = g_main_context_query(context, maxPriority, &glibTimeout, nullptr, 0);
+    t_glibTimeout = glibTimeout;
+    t_glibFdCount = fdCount;
 
-    // stage 0 sources are bus and clock timeouts, if one ever grows an fd before the wait polls
-    // handles, never sleep past a short poll
-    DWORD timeout = glibTimeout < 0 || fdCount > 0 ? 10 : static_cast<DWORD>(glibTimeout);
-    return std::min(webkitTimeout, timeout);
+    // fds are polled, not waited on: the wait watches one handle, so an fd source caps the sleep.
+    // glib always registers its own wakeup pipe as exactly one fd, so one fd means "nothing but the
+    // pipe" and it only has to be polled often enough to notice a source posted from another thread,
+    // not at the 10 ms a real source needs. capping every process to 10 ms in that case pinned three
+    // of them to a 100 hz wake and cost ~1% of a core on an idle page (§10 s1).
+    if (glibTimeout >= 0) {
+        DWORD timeout = static_cast<DWORD>(glibTimeout);
+        if (fdCount > 1)
+            timeout = std::min<DWORD>(timeout, kGLibPollWithSources);
+        return std::min<DWORD>(webkitTimeout, timeout);
+    }
+    if (fdCount > 1)
+        return std::min<DWORD>(webkitTimeout, kGLibPollWithSources);
+    if (fdCount == 1)
+        return std::min<DWORD>(webkitTimeout, kGLibPollWakeupOnly);
+    return webkitTimeout;
 }
 #endif
 
@@ -129,12 +155,49 @@ void RunLoop::run()
             fprintf(trace, "--- run loop in pid %lu, deadline timer %s\n", static_cast<unsigned long>(GetCurrentProcessId()),
                 runLoop.m_deadlineTimer ? "created" : "MISSING");
     }
+    // Temporary diagnosis for §10 s1, dead unless WEBKIT_RUNLOOP_BUDGET names a file: prices one second of
+    // this loop stage by stage, because the wait count says how often it wakes and nothing about what the
+    // wake costs.
+    FILE* budget = nullptr;
+    if (const char* budgetPath = getenv("WEBKIT_RUNLOOP_BUDGET"))
+        budget = fopen(budgetPath, "a");
+    if (budget)
+        fprintf(budget, "--- run loop budget in pid %lu\n", static_cast<unsigned long>(GetCurrentProcessId()));
+    const bool timing = budget != nullptr;
+    auto nowUs = [] {
+        LARGE_INTEGER counter;
+        LARGE_INTEGER frequency;
+        QueryPerformanceCounter(&counter);
+        QueryPerformanceFrequency(&frequency);
+        return static_cast<double>(counter.QuadPart) * 1000000.0 / static_cast<double>(frequency.QuadPart);
+    };
+    double fireUs = 0, glibUs = 0, msgUs = 0, timerUs = 0, waitUs = 0;
+    unsigned long iterations = 0;
+    double windowUs = 0;
+    auto threadCpuUs = [] {
+        FILETIME creation, exit, kernel, user;
+        if (!::GetThreadTimes(::GetCurrentThread(), &creation, &exit, &kernel, &user))
+            return 0.0;
+        auto toUs = [](const FILETIME& t) {
+            return (static_cast<double>(t.dwHighDateTime) * 4294967296.0 + static_cast<double>(t.dwLowDateTime)) / 10.0;
+        };
+        return toUs(kernel) + toUs(user);
+    };
+    double threadCpuStart = timing ? threadCpuUs() : 0;
+
     while (true) {
+        double t0 = timing ? nowUs() : 0;
         runLoop.fireTimers();
+        double t1 = timing ? nowUs() : 0;
+        if (timing)
+            fireUs += t1 - t0;
 #if USE(GSTREAMER)
         auto* glibContext = glibContextForCurrentRunLoop();
         drainGLibContext(glibContext);
 #endif
+        double t2 = timing ? nowUs() : 0;
+        if (timing)
+            glibUs += t2 - t1;
         MSG message;
         while (BOOL result = ::PeekMessage(&message, nullptr, 0, 0, PM_REMOVE)) {
             if (result == -1)
@@ -143,11 +206,17 @@ void RunLoop::run()
                 return;
             runLoop.dispatchMessage(message);
         }
+        double t2b = timing ? nowUs() : 0;
+        if (timing)
+            msgUs += t2b - t2;
 
         DWORD timeout = runLoop.msTillNextTimer();
 #if USE(GSTREAMER)
         timeout = glibWaitTimeout(glibContext, timeout);
 #endif
+        double t3 = timing ? nowUs() : 0;
+        if (timing)
+            timerUs += t3 - t2b;
         if (timeout > 0) {
             // The deadline goes on a waitable timer and the wait watches that handle. A *timeout* passed to
             // MsgWaitForMultipleObjectsEx is rounded up to the system clock tick, 15.6 ms by default, so a 1 ms
@@ -168,9 +237,33 @@ void RunLoop::run()
             if (trace) {
                 LARGE_INTEGER after;
                 QueryPerformanceCounter(&after);
-                fprintf(trace, "wait asked %lu ms, got %.3f ms\n", timeout,
-                    static_cast<double>(after.QuadPart - before.QuadPart) * 1000.0 / 10000000.0);
+                fprintf(trace, "wait asked %lu ms, got %.3f ms, glib %d, fds %d, pid %lu\n", timeout,
+                    static_cast<double>(after.QuadPart - before.QuadPart) * 1000.0 / 10000000.0,
+                    t_glibTimeout, t_glibFdCount, static_cast<unsigned long>(GetCurrentProcessId()));
                 fflush(trace);
+            }
+        }
+        if (timing) {
+            double t4 = nowUs();
+            waitUs += t4 - t3;
+            ++iterations;
+            windowUs += t4 - t0;
+            if (windowUs >= 1000000.0) {
+                double n = static_cast<double>(iterations);
+                double cpuNow = threadCpuUs();
+                double cpuUs = cpuNow - threadCpuStart;
+                // the stages only price the code between the syscalls; real thread cpu also carries the cost of
+                // entering and leaving the wait, which is invisible inside a 50 ms sleep and is what is left over
+                fprintf(budget, "pid %lu loop %.1f ms: %lu iters, per iter fire %.1f, glib %.1f, msgs %.1f, timers %.1f, wait %.1f us, "
+                    "loop total %.1f us/iter, thread cpu %.0f us = %.3f%% of a core, unaccounted %.1f us\n",
+                    static_cast<unsigned long>(GetCurrentProcessId()), windowUs / 1000.0, iterations,
+                    fireUs / n, glibUs / n, msgUs / n, timerUs / n, waitUs / n, windowUs / n,
+                    cpuUs, cpuUs * 100.0 / windowUs, cpuUs - (fireUs + glibUs + msgUs + timerUs));
+                fflush(budget);
+                fireUs = glibUs = msgUs = timerUs = waitUs = 0;
+                iterations = 0;
+                windowUs = 0;
+                threadCpuStart = cpuNow;
             }
         }
     }

@@ -191,12 +191,18 @@ static void installCrashDumpWatcher(HANDLE process, DWORD processID)
 void ProcessLauncher::launchProcess()
 {
     // First, create the server and client identifiers.
-    HANDLE serverIdentifier, clientIdentifier;
+    HANDLE serverIdentifier = INVALID_HANDLE_VALUE;
+    HANDLE clientIdentifier = INVALID_HANDLE_VALUE;
     if (!IPC::createServerAndClientIdentifiers(serverIdentifier, clientIdentifier)) {
-        // FIXME: What should we do here?
-        ASSERT_NOT_REACHED();
+        // Without the pipe there is nothing to pass to the child, so do not go on with two uninitialized
+        // handles: fail the launch the same way a failed CreateProcess does, by reporting no connection.
+        WTFLogAlways("ProcessLauncherWin: could not create the ipc pipe for the child process");
+        RefPtr<ProcessLauncher> protectedThis(this);
+        RunLoop::mainSingleton().dispatch([protectedThis] {
+            protectedThis->didFinishLaunchingProcess(0, IPC::Connection::Identifier { });
+        });
+        return;
     }
-
     // Ensure that the child process inherits the client identifier.
     ::SetHandleInformation(clientIdentifier, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
 
@@ -253,11 +259,21 @@ void ProcessLauncher::launchProcess()
         securityCapabilities.CapabilityCount = static_cast<DWORD>(capabilities.size());
     }
 
+    // A handle in PROC_THREAD_ATTRIBUTE_HANDLE_LIST must be inheritable, or CreateProcess rejects the whole
+    // launch with ERROR_INVALID_PARAMETER. The log file used to be opened with a null security descriptor,
+    // which makes it non-inheritable: turning on WEBKIT_APPCRASH_LOG therefore stopped the web process from
+    // starting at all, and the failure was silent because the code below had no error path.
+    SECURITY_ATTRIBUTES inheritable { sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE };
     HANDLE childStandardError = INVALID_HANDLE_VALUE;
+    HANDLE childStandardInput = INVALID_HANDLE_VALUE;
     if (appContainer) {
         auto* logPath = getenv("WEBKIT_APPCRASH_LOG");
         if (logPath && *logPath)
-            childStandardError = ::CreateFileA(logPath, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            childStandardError = ::CreateFileA(logPath, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &inheritable, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        // STARTF_USESTDHANDLES with a null hStdInput hands the child an invalid stdin, which some crt
+        // startup paths treat as a failure. Give it a real, empty, inheritable handle instead.
+        if (childStandardError != INVALID_HANDLE_VALUE)
+            childStandardInput = ::CreateFileA("NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &inheritable, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     }
     unsigned attributeCount = (contained ? 1u : 0u) + (appContainer ? 1u : 0u);
     LPPROC_THREAD_ATTRIBUTE_LIST attributeList = nullptr;
@@ -274,6 +290,8 @@ void ProcessLauncher::launchProcess()
                 unsigned handleCount = 1;
                 if (childStandardError != INVALID_HANDLE_VALUE) {
                     inheritHandles[handleCount++] = childStandardError;
+                    if (childStandardInput != INVALID_HANDLE_VALUE)
+                        inheritHandles[handleCount++] = childStandardInput;
                 }
                 ok = ok && ::UpdateProcThreadAttribute(attributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inheritHandles, handleCount * sizeof(HANDLE), nullptr, nullptr);
             }
@@ -298,7 +316,7 @@ void ProcessLauncher::launchProcess()
             startupInfoEx.StartupInfo.dwFlags |= STARTF_USESTDHANDLES;
             startupInfoEx.StartupInfo.hStdError = childStandardError;
             startupInfoEx.StartupInfo.hStdOutput = childStandardError;
-            startupInfoEx.StartupInfo.hStdInput = nullptr;
+            startupInfoEx.StartupInfo.hStdInput = childStandardInput != INVALID_HANDLE_VALUE ? childStandardInput : childStandardError;
         }
         startupInfoEx.StartupInfo.wShowWindow = SW_HIDE;
         startupInfoEx.lpAttributeList = attributeList;
@@ -310,6 +328,8 @@ void ProcessLauncher::launchProcess()
 
     if (childStandardError != INVALID_HANDLE_VALUE)
         ::CloseHandle(childStandardError);
+    if (childStandardInput != INVALID_HANDLE_VALUE)
+        ::CloseHandle(childStandardInput);
 
     for (auto sid : capabilitySids) {
         if (sid)
@@ -320,8 +340,28 @@ void ProcessLauncher::launchProcess()
     ::CloseHandle(clientIdentifier);
 
     if (!result) {
-        // FIXME: What should we do here?
-        ASSERT_NOT_REACHED();
+        // Fail loudly and fail closed. The old code only had ASSERT_NOT_REACHED() here, which is a no-op in a
+        // release build: processInformation stayed zeroed, the job object assign failed on a null handle, and
+        // the launch was reported as successful with pid 0, so the tab sat there with no page and no message.
+        auto error = ::GetLastError();
+        const char* typeName = "auxiliary";
+        switch (m_launchOptions.processType) {
+        case ProcessType::Web: typeName = "web"; break;
+        case ProcessType::Network: typeName = "network"; break;
+#if ENABLE(GPU_PROCESS)
+        case ProcessType::GPU: typeName = "gpu"; break;
+#endif
+        default: break;
+        }
+        WTFLogAlways("ProcessLauncherWin: CreateProcess failed for the %s process: error %lu", typeName, static_cast<unsigned long>(error));
+        if (contained)
+            WTFLogAlways("ProcessLauncherWin: the job object containment could not be applied because there is no child");
+        ::CloseHandle(serverIdentifier);
+        RefPtr<ProcessLauncher> protectedThis(this);
+        RunLoop::mainSingleton().dispatch([protectedThis] {
+            protectedThis->didFinishLaunchingProcess(0, IPC::Connection::Identifier { });
+        });
+        return;
     }
 
     if (contained) {
@@ -331,7 +371,7 @@ void ProcessLauncher::launchProcess()
             ::TerminateProcess(processInformation.hProcess, 1);
             ::CloseHandle(processInformation.hThread);
             ::CloseHandle(processInformation.hProcess);
-            ::CloseHandle(clientIdentifier);
+            ::CloseHandle(serverIdentifier);
             return;
         }
     }

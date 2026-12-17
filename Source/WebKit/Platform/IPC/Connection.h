@@ -37,6 +37,9 @@
 #include "ReceiverMatcher.h"
 #include "SyncRequestID.h"
 #include "Timeout.h"
+#if OS(WINDOWS)
+#include <wtf/win/Win32Handle.h>
+#endif
 #include <atomic>
 #include <new>
 #include <tuple>
@@ -407,6 +410,28 @@ public:
     std::optional<audit_token_t> getAuditToken();
     pid_t remoteProcessID() const;
 #endif
+
+    // Who is on the other end, when the launcher knows. A handle in a message is normally sent as "value, pid of
+    // the process it is valid in" and the receiver duplicates it out of that process; a receiver in a sandbox
+    // cannot (measured, M:/plan/findings.md "why the appcontainer sandbox cannot be turned on"), so a sender that
+    // knows its peer pushes the handle into it and sends a value that is already valid there. Zero means unknown,
+    // and the transfer stays a pull.
+    void setRemoteProcessIdentifier(unsigned processIdentifier) { m_remoteProcessIdentifier = processIdentifier; }
+    unsigned remoteProcessIdentifier() const { return m_remoteProcessIdentifier; }
+
+    // Lives for exactly one encode, so a message with several handles opens the peer once and closes it after.
+    struct HandOff {
+        explicit HandOff(unsigned peerProcessID)
+#if OS(WINDOWS)
+            : m_scope(peerProcessID)
+#endif
+        {
+            UNUSED_PARAM(peerProcessID);
+        }
+#if OS(WINDOWS)
+        Win32Handle::HandOffScope m_scope;
+#endif
+    };
 
 #if USE(GLIB)
     void sendCredentials() const;
@@ -804,6 +829,8 @@ private:
     UniqueID m_uniqueID;
     bool m_isServer;
     std::atomic<bool> m_isValid { true };
+    // zero until the launcher says who the child is, which is what a pushed handle is duplicated into
+    unsigned m_remoteProcessIdentifier { 0 };
 
     bool m_onlySendMessagesAsDispatchWhenWaitingForSyncReplyWhenProcessingSuchAMessage { false };
     bool m_shouldExitOnSyncMessageSendFailure { false };
@@ -991,6 +1018,7 @@ Error Connection::send(T&& message, uint64_t destinationID, OptionSet<SendOption
     static_assert(!messageIsAsyncWithReply(T::name()), "Message with reply must be sent with sendWithAsyncReply");
 
     auto encoder = makeUniqueRef<Encoder>(T::name(), destinationID);
+    HandOff handOff { remoteProcessIdentifier() };
     message.encode(encoder.get());
 
     return sendMessage(WTF::move(encoder), sendOptions, qos);
@@ -1013,6 +1041,7 @@ std::optional<Connection::AsyncReplyID> Connection::sendWithAsyncReply(T&& messa
     auto handler = makeAsyncReplyHandler<T>(std::forward<C>(completionHandler));
     auto replyID = handler.replyID;
     auto encoder = makeUniqueRef<Encoder>(T::name(), destinationID);
+    HandOff handOff { remoteProcessIdentifier() };
     encoder.get() << *replyID;
     message.encode(encoder.get());
     if (sendMessageWithAsyncReply(WTF::move(encoder), WTF::move(handler), sendOptions) == Error::NoError)
@@ -1029,6 +1058,7 @@ std::optional<Connection::AsyncReplyID> Connection::sendWithAsyncReplyOnDispatch
     auto handler = makeAsyncReplyHandlerWithDispatcher<T>(std::forward<C>(completionHandler), dispatcher);
     auto replyID = handler.replyID;
     auto encoder = makeUniqueRef<Encoder>(T::name(), destinationID);
+    HandOff handOff { remoteProcessIdentifier() };
     encoder.get() << *replyID;
     message.encode(encoder.get());
     if (sendMessageWithAsyncReplyWithDispatcher(WTF::move(encoder), WTF::move(handler), sendOptions) == Error::NoError)
@@ -1046,6 +1076,7 @@ Ref<Promise> Connection::sendWithPromisedReply(T&& message, uint64_t destination
     auto promise = producer.promise();
     auto handler = makeAsyncReplyHandlerWithDispatcher<PC, T, Promise>(WTF::move(producer));
     auto encoder = makeUniqueRef<Encoder>(T::name(), destinationID);
+    HandOff handOff { remoteProcessIdentifier() };
     encoder.get() << *handler.replyID;
     message.encode(encoder.get());
     sendMessageWithAsyncReplyWithDispatcher(WTF::move(encoder), WTF::move(handler), sendOptions);
@@ -1064,6 +1095,7 @@ template<typename T> Connection::SendSyncResult<T> Connection::sendSync(T&& mess
     }
 
     // Encode the rest of the input arguments.
+    HandOff handOff { remoteProcessIdentifier() };
     message.encode(encoder.get());
 
     // Now send the message and wait for a reply.
@@ -1087,6 +1119,7 @@ template<typename T, typename... Arguments>
 void Connection::sendAsyncReply(AsyncReplyID asyncReplyID, Arguments&&... arguments)
 {
     auto encoder = makeUniqueRef<Encoder>(T::asyncMessageReplyName(), asyncReplyID.toUInt64());
+    HandOff handOff { remoteProcessIdentifier() };
     (encoder.get() << ... << std::forward<Arguments>(arguments));
     sendSyncReply(WTF::move(encoder));
 }

@@ -42,6 +42,8 @@
 
 #if !OS(WINDOWS)
 #include <unistd.h>
+#else
+#include <windows.h>
 #endif
 
 #if OS(LINUX)
@@ -53,6 +55,37 @@
 
 namespace WebKit {
 using namespace WebCore;
+
+#if OS(WINDOWS)
+// Who created this process. The command line the launcher builds carries this process's own identifiers, not
+// the parent's pid, and NtQueryInformationProcess is the only way to ask the kernel. Nothing else is queried:
+// the pid is all a pushed handle needs, because the ui process already grants a container child the
+// PROCESS_DUP_HANDLE right it takes to duplicate into it (ProcessLauncherWin.cpp).
+static unsigned parentProcessIdentifier()
+{
+    struct ProcessBasicInformation {
+        LONG exitStatus;
+        void* pebBaseAddress;
+        ULONG_PTR affinityMask;
+        LONG basePriority;
+        ULONG_PTR uniqueProcessId;
+        ULONG_PTR inheritedFromUniqueProcessId;
+    } info { };
+
+    static auto queryInformationProcess = []() -> LONG (NTAPI*)(HANDLE, ULONG, void*, ULONG, ULONG*) {
+        HMODULE ntdll = ::GetModuleHandleW(L"ntdll.dll");
+        if (!ntdll)
+            return nullptr;
+        return reinterpret_cast<LONG (NTAPI*)(HANDLE, ULONG, void*, ULONG, ULONG*)>(::GetProcAddress(ntdll, "NtQueryInformationProcess"));
+    }();
+    if (!queryInformationProcess)
+        return 0;
+    // process basic information is 0, and the field wanted is the sixth
+    if (queryInformationProcess(::GetCurrentProcess(), 0, &info, sizeof(info), nullptr) < 0)
+        return 0;
+    return static_cast<unsigned>(info.inheritedFromUniqueProcessId);
+}
+#endif
 
 AuxiliaryProcess::AuxiliaryProcess()
     : m_terminationCounter(0)
@@ -113,6 +146,12 @@ void AuxiliaryProcess::initialize(AuxiliaryProcessInitializationParameters&& par
     WebPageProxyIdentifier::enableGenerationProtection();
 
     Ref connection = IPC::Connection::createClientConnection(WTF::move(parameters.connectionIdentifier), connectionReceiveQueueQOS());
+#if OS(WINDOWS)
+    // The ui process is this process's creator, and it is the one that sends a handle by value. Telling the
+    // connection who the peer is lets a handle be pushed into the ui process instead of being pulled out of
+    // it, which a sandboxed child cannot do (findings.md, "why the appcontainer sandbox cannot be turned on").
+    connection->setRemoteProcessIdentifier(parentProcessIdentifier());
+#endif
     lazyInitialize(m_connection, connection.copyRef());
     initializeConnection(connection.ptr());
     connection->open(*this);

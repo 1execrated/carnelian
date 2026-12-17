@@ -33,9 +33,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <shlwapi.h>
+#include <aclapi.h>
 #include <dbghelp.h>
 #include <sddl.h>
 #include <userenv.h>
+#include <wtf/NeverDestroyed.h>
 #include <wtf/RunLoop.h>
 #include <wtf/text/StringBuilder.h>
 
@@ -156,6 +158,128 @@ static void webProcessCapabilities(std::array<SID_AND_ATTRIBUTES, 2>& capabiliti
         capabilities[i] = { capabilitySids[i], SE_GROUP_ENABLED };
 }
 
+// A handle crosses a process boundary in this tree by the *receiver* calling
+// OpenProcess(PROCESS_DUP_HANDLE, sender) and then DuplicateHandle (Source/WTF/wtf/win/Win32Handle.cpp:112).
+// A receiver that runs in an appcontainer is denied that open even on its own parent, because the kernel runs
+// the dacl check twice - once for the token's normal sids, once for its restricted sids, and the package sid
+// is in the second set. Measured on this box with M:/tmp/acdup.cpp, which launches exactly the container this
+// launcher builds: the child is denied with error 5, and one ace naming the package sid with
+// PROCESS_DUP_HANDLE makes the same open, the duplicate and a read through it succeed. So an appcontainer
+// launch grants that one right, and nothing else, on every process the child can receive a handle from: the
+// ui process and the other auxiliary processes (the network process hands over connection handles and file
+// mappings directly, and so does the gpu process). The pre-container trust model is unchanged - a receiver
+// could always duplicate handles out of its sender - but a container child is still a low integrity token with
+// no filesystem access beyond what the acls grant it and which cannot open a process it was not given.
+static bool daclGrantsTo(PSID sid, ACCESS_MASK mask, PACL acl)
+{
+    if (!acl)
+        return false;
+    ACL_SIZE_INFORMATION info { };
+    if (!::GetAclInformation(acl, &info, sizeof(info), AclSizeInformation))
+        return false;
+    for (DWORD i = 0; i < info.AceCount; i++) {
+        void* entry = nullptr;
+        if (!::GetAce(acl, i, &entry))
+            continue;
+        auto* header = static_cast<ACE_HEADER*>(entry);
+        if (header->AceType != ACCESS_ALLOWED_ACE_TYPE)
+            continue;
+        auto* allowed = static_cast<ACCESS_ALLOWED_ACE*>(entry);
+        if ((allowed->Mask & mask) == mask && ::EqualSid(reinterpret_cast<PSID>(&allowed->SidStart), sid))
+            return true;
+    }
+    return false;
+}
+
+static bool grantContainerHandleTransfer(HANDLE process, PSID containerSid)
+{
+    // the pid is only for the log lines; a container that cannot be granted has no other way to say so
+    DWORD data = ::GetProcessId(process);
+    // GetCurrentProcess() is (HANDLE)-1, which is INVALID_HANDLE_VALUE, so a guard on that value would skip the
+    // ui process itself and leave the one process every child must open ungranted. Only null means nothing.
+    if (!process || !containerSid)
+        return false;
+
+    PACL existingAcl = nullptr;
+    PSECURITY_DESCRIPTOR descriptor = nullptr;
+    DWORD readError = ::GetSecurityInfo(process, SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, &existingAcl, nullptr, &descriptor);
+    if (readError != ERROR_SUCCESS) {
+        WTFLogAlways("ProcessLauncherWin: could not read the dacl of pid %lu: error %lu", static_cast<unsigned long>(data), static_cast<unsigned long>(readError));
+        return false;
+    }
+
+    bool changed = false;
+    // the sid in ascii, because a log line takes a char format and %s of a wchar_t would print a pointer
+    char containerSidText[192] = "(unprintable)";
+    LPWSTR containerSidWide = nullptr;
+    if (::ConvertSidToStringSidW(containerSid, &containerSidWide) && containerSidWide) {
+        ::WideCharToMultiByte(CP_UTF8, 0, containerSidWide, -1, containerSidText, sizeof(containerSidText), nullptr, nullptr);
+        ::LocalFree(containerSidWide);
+    }
+    bool already = daclGrantsTo(containerSid, PROCESS_DUP_HANDLE, existingAcl);
+    WTFLogAlways("ProcessLauncherWin: dacl of pid %lu, container sid %s, already granted: %s", static_cast<unsigned long>(data),
+        containerSidText, already ? "yes" : "no");
+    if (!already) {
+        EXPLICIT_ACCESSW entry { };
+        entry.grfAccessPermissions = PROCESS_DUP_HANDLE;
+        entry.grfAccessMode = GRANT_ACCESS;
+        entry.grfInheritance = NO_INHERITANCE;
+        entry.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+        entry.Trustee.TrusteeType = TRUSTEE_IS_UNKNOWN;
+        entry.Trustee.ptstrName = reinterpret_cast<LPWCH>(containerSid);
+
+        PACL updatedAcl = nullptr;
+        DWORD status = ::SetEntriesInAclW(1, &entry, existingAcl, &updatedAcl);
+        if (status == ERROR_SUCCESS) {
+            status = ::SetSecurityInfo(process, SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, updatedAcl, nullptr);
+            if (status == ERROR_SUCCESS)
+                changed = true;
+            else
+                WTFLogAlways("ProcessLauncherWin: could not grant the container handle transfer right: error %lu", static_cast<unsigned long>(status));
+        } else
+            WTFLogAlways("ProcessLauncherWin: could not build the dacl for the container handle transfer: error %lu", static_cast<unsigned long>(status));
+        if (updatedAcl)
+            ::LocalFree(updatedAcl);
+    }
+    if (descriptor)
+        ::LocalFree(descriptor);
+    return changed;
+}
+
+// The network and gpu processes a web process may receive handles from. Web processes are not kept: on this
+// platform a web process talks to the ui process and to the network process, never to another web process.
+static Vector<DWORD>& auxiliaryProcessIDs()
+{
+    static NeverDestroyed<Vector<DWORD>> ids;
+    return ids;
+}
+
+static bool& containerChildIsRunning()
+{
+    static bool running = false;
+    return running;
+}
+
+static void grantHandleTransfersForContainerChild(PSID containerSid, HANDLE justLaunched)
+{
+    if (!containerSid)
+        return;
+    bool uiProcessChanged = grantContainerHandleTransfer(::GetCurrentProcess(), containerSid);
+    WTFLogAlways("ProcessLauncherWin: container handle transfer on the ui process: %s", uiProcessChanged ? "ace written" : "already granted (or the dacl could not be read)");
+    for (auto pid : auxiliaryProcessIDs()) {
+        HANDLE process = ::OpenProcess(READ_CONTROL | WRITE_DAC, FALSE, pid);
+        if (!process) {
+            WTFLogAlways("ProcessLauncherWin: could not open auxiliary pid %lu to grant it: error %lu", static_cast<unsigned long>(pid), static_cast<unsigned long>(::GetLastError()));
+            continue;
+        }
+        bool changed = grantContainerHandleTransfer(process, containerSid);
+        WTFLogAlways("ProcessLauncherWin: container handle transfer on auxiliary pid %lu: %s", static_cast<unsigned long>(pid), changed ? "ace written" : "already granted (or the dacl could not be read)");
+        ::CloseHandle(process);
+    }
+    if (justLaunched)
+        grantContainerHandleTransfer(justLaunched, containerSid);
+}
+
 void ProcessLauncher::launchProcess()
 {
     // First, create the server and client identifiers.
@@ -234,16 +358,22 @@ void ProcessLauncher::launchProcess()
     SECURITY_ATTRIBUTES inheritable { sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE };
     HANDLE childStandardError = INVALID_HANDLE_VALUE;
     HANDLE childStandardInput = INVALID_HANDLE_VALUE;
-    if (appContainer) {
+    // The child's stderr is the only place an auxiliary process can say anything, and it used to be wired up
+    // only for an appcontainer launch - so the moment the sandbox was off, the one instrument that explains a
+    // child was missing. It is not a sandbox feature: any launch gets it when the variable is set.
+    {
         auto* logPath = getenv("WEBKIT_APPCRASH_LOG");
+        // Append, not create: every auxiliary process of the tree shares this one path, so a truncating open
+        // would have each child erase the last child's last words. Each line the child writes carries its pid.
         if (logPath && *logPath)
-            childStandardError = ::CreateFileA(logPath, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &inheritable, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            childStandardError = ::CreateFileA(logPath, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, &inheritable, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
         // STARTF_USESTDHANDLES with a null hStdInput hands the child an invalid stdin, which some crt
         // startup paths treat as a failure. Give it a real, empty, inheritable handle instead.
         if (childStandardError != INVALID_HANDLE_VALUE)
             childStandardInput = ::CreateFileA("NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &inheritable, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     }
-    unsigned attributeCount = (contained ? 1u : 0u) + (appContainer ? 1u : 0u);
+    bool wantsHandles = contained || appContainer || childStandardError != INVALID_HANDLE_VALUE;
+    unsigned attributeCount = (wantsHandles ? 1u : 0u) + (appContainer ? 1u : 0u);
     LPPROC_THREAD_ATTRIBUTE_LIST attributeList = nullptr;
     STARTUPINFOEXW startupInfoEx { };
     DWORD flags = 0;
@@ -253,7 +383,7 @@ void ProcessLauncher::launchProcess()
         attributeList = static_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(::HeapAlloc(::GetProcessHeap(), 0, attributeListSize));
         if (attributeList && ::InitializeProcThreadAttributeList(attributeList, attributeCount, 0, &attributeListSize)) {
             bool ok = true;
-            if (contained || appContainer) {
+            if (wantsHandles) {
                 HANDLE inheritHandles[3] = { clientIdentifier, nullptr, nullptr };
                 unsigned handleCount = 1;
                 if (childStandardError != INVALID_HANDLE_VALUE) {
@@ -276,6 +406,11 @@ void ProcessLauncher::launchProcess()
             attributeList = nullptr;
         }
     }
+
+    // Grant before the child exists: the child's first handle transfer is the network process connection, and
+    // it starts retrying the moment it is up, so the acl must already be there.
+    if (appContainer)
+        grantHandleTransfersForContainerChild(webProcessAppContainerSid(), nullptr);
 
     if (attributeList) {
         startupInfoEx.StartupInfo.cb = sizeof(startupInfoEx);
@@ -346,6 +481,20 @@ void ProcessLauncher::launchProcess()
 
     // Don't leak the thread handle.
     ::CloseHandle(processInformation.hThread);
+
+    if (appContainer)
+        containerChildIsRunning() = true;
+    else {
+        // A process launched after the container child needs the same ace, or the child cannot duplicate a
+        // handle out of it. A network process restart is the ordinary way that happens.
+        if (containerChildIsRunning())
+            grantHandleTransfersForContainerChild(webProcessAppContainerSid(), processInformation.hProcess);
+        if (m_launchOptions.processType != ProcessType::Web) {
+            auxiliaryProcessIDs().append(processInformation.dwProcessId);
+            if (auxiliaryProcessIDs().size() > 32)
+                auxiliaryProcessIDs().removeAt(0);
+        }
+    }
 
     // We've finished launching the process, message back to the run loop.
     RefPtr<ProcessLauncher> protectedThis(this);

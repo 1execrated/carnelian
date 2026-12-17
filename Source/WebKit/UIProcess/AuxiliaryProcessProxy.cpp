@@ -449,6 +449,9 @@ void AuxiliaryProcessProxy::didFinishLaunching(ProcessLauncher* launcher, IPC::C
 #endif
 
     RefPtr connection = IPC::Connection::createServerConnection(WTF::move(connectionIdentifier), Thread::QOS::UserInteractive);
+    // the child's pid, so a handle in a message to it can be pushed into it instead of being left for it to pull
+    if (auto pid = processID())
+        connection->setRemoteProcessIdentifier(pid);
     m_connection = connection.copyRef();
     auto addResult = connectionToProcessMap().add(m_connection->uniqueID(), *this);
     ASSERT_UNUSED(addResult, addResult.isNewEntry);

@@ -50,7 +50,24 @@ public:
 
     struct IPCData {
         uintptr_t handle;
+        // The process the value is a handle in. Zero means the value is already a handle in the receiving
+        // process, which is what a pushed transfer sends: the sender duplicates into the peer and hands over
+        // the value that is valid there, so the receiver adopts instead of opening a process it may not open.
         DWORD processID;
+    };
+
+    // Where the messages encoded on this thread are going, for as long as the scope lives. A handle is pushed
+    // into that process instead of being described as "mine"; a zero or absent target keeps the old form. The
+    // scope opens the peer once and closes it at the end, so a message with four handles opens one process.
+    class HandOffScope {
+    public:
+        explicit WTF_EXPORT_PRIVATE HandOffScope(DWORD processID);
+        WTF_EXPORT_PRIVATE ~HandOffScope();
+        HandOffScope(const HandOffScope&) = delete;
+        HandOffScope& operator=(const HandOffScope&) = delete;
+
+    private:
+        HANDLE m_previous { nullptr };
     };
 
     WTF_EXPORT_PRIVATE IPCData toIPCData();

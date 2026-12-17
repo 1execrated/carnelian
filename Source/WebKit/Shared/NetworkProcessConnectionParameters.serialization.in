@@ -22,6 +22,7 @@
 
 struct WebKit::NetworkProcessConnectionParameters {
     WebKit::SharedPreferencesForWebProcess sharedPreferencesForWebProcess;
+    uint32_t webProcessPID;
 #if ENABLE(IPC_TESTING_API)
     bool ignoreInvalidMessageForTesting;
 #endif

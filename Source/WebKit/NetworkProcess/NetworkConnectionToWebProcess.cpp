@@ -171,6 +171,12 @@ NetworkConnectionToWebProcess::NetworkConnectionToWebProcess(WebCore::ProcessIde
     // Otherwise, the WebProcess would process incoming synchronous IPC while waiting for a synchronous IPC
     // reply from the Network process, which would be unsafe.
     Ref protectedConnection = m_connection;
+    // Who the other end is, so a handle in a message to that web process is pushed into it. A web process in an
+    // appcontainer cannot duplicate a handle out of this process, and the pull is the old default.
+    if (parameters.webProcessPID)
+        protectedConnection->setRemoteProcessIdentifier(parameters.webProcessPID);
+    else
+        RELEASE_LOG_ERROR(Process, "NetworkConnectionToWebProcess: no pid for web process core identifier %" PRIu64 ", handle transfers to it stay pulls", webProcessIdentifier.toUInt64());
     protectedConnection->setOnlySendMessagesAsDispatchWhenWaitingForSyncReplyWhenProcessingSuchAMessage(true);
     protectedConnection->open(*this);
 #if USE(RUNNINGBOARD)

@@ -41,6 +41,9 @@ namespace WebKit {
 
 struct GPUProcessConnectionParameters {
     WebCore::ProcessIdentity webProcessIdentity;
+    // The web process's operating system pid, so a handle sent to it can be pushed into it instead of pulled
+    // out of this process by a receiver that a sandbox forbids doing that. Zero means unknown.
+    uint32_t webProcessPID { 0 };
     SharedPreferencesForWebProcess sharedPreferencesForWebProcess;
     bool isLockdownModeEnabled { false };
 #if ENABLE(IPC_TESTING_API)

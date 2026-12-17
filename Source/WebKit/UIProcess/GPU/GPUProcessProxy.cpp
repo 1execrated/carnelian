@@ -543,6 +543,8 @@ void GPUProcessProxy::createGPUProcessConnection(WebProcessProxy& webProcessProx
 
     RELEASE_LOG(ProcessSuspension, "%p - GPUProcessProxy is taking a background assertion because a web process is requesting a connection", this);
     startResponsivenessTimer(UseLazyStop::No);
+    // the web process's pid, so the gpu process can push a handle into it rather than leave it to pull one out
+    parameters.webProcessPID = webProcessProxy.processID();
     sendWithAsyncReply(Messages::GPUProcess::CreateGPUConnectionToWebProcess { webProcessProxy.coreProcessIdentifier(), webProcessProxy.sessionID(), WTF::move(connectionIdentifier), WTF::move(parameters) }, [weakThis = WeakPtr { *this }]() mutable {
         if (RefPtr protectedThis = weakThis.get())
             protectedThis->stopResponsivenessTimer();

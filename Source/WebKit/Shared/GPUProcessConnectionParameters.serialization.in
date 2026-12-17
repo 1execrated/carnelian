@@ -24,6 +24,7 @@
 
 [RValue] struct WebKit::GPUProcessConnectionParameters {
     WebCore::ProcessIdentity webProcessIdentity;
+    uint32_t webProcessPID;
     WebKit::SharedPreferencesForWebProcess sharedPreferencesForWebProcess;
     bool isLockdownModeEnabled;
 #if ENABLE(IPC_TESTING_API)

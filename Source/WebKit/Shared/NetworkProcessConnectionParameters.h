@@ -37,6 +37,10 @@ namespace WebKit {
 
 struct NetworkProcessConnectionParameters {
     SharedPreferencesForWebProcess sharedPreferencesForWebProcess;
+    // The web process's operating system process id, so a handle sent to it can be pushed into it instead of
+    // being left for it to pull: a web process in an appcontainer cannot duplicate a handle out of its peers
+    // (findings.md, "why the appcontainer sandbox cannot be turned on"). Zero means unknown.
+    uint32_t webProcessPID { 0 };
 #if ENABLE(IPC_TESTING_API)
     bool ignoreInvalidMessageForTesting { false };
 #endif

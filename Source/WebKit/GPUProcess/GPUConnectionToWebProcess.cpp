@@ -363,6 +363,11 @@ GPUConnectionToWebProcess::GPUConnectionToWebProcess(GPUProcess& gpuProcess, Web
     // This must be called before any media playback function is invoked.
     enableMediaPlaybackIfNecessary();
 
+    // Who the other end is, so a handle in a message to that web process - a shared texture, a semaphore - is
+    // pushed into it, because a web process in an appcontainer cannot duplicate one out of this process.
+    if (parameters.webProcessPID)
+        m_connection->setRemoteProcessIdentifier(parameters.webProcessPID);
+
     // Use this flag to force synchronous messages to be treated as asynchronous messages in the WebProcess.
     // Otherwise, the WebProcess would process incoming synchronous IPC while waiting for a synchronous IPC
     // reply from the GPU process, which would be unsafe.

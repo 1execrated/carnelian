@@ -170,6 +170,16 @@ WTF_EXPORT_PRIVATE String encodeForFileName(const String&);
 WTF_EXPORT_PRIVATE String decodeFromFilename(const String&);
 
 WTF_EXPORT_PRIVATE bool filesHaveSameVolume(const String&, const String&);
+#if PLATFORM(WIN)
+// The volume a path lives on, from the path alone: "X:\\" for a drive, "\\\\server\\share" for a UNC path.
+// No file is opened, which matters because filesHaveSameVolume() runs in the web process and a sandboxed web
+// process cannot open an arbitrary path to read its volume serial number.
+WTF_EXPORT_PRIVATE std::optional<String> volumeRootPath(const String&);
+// Whether this process is running inside an appcontainer, i.e. its token carries an appcontainer sid. The web
+// process is when WEBKIT_PROCESS_APPCONTAINER is on, and what it may open then is a different set of paths, so
+// the media source asks this instead of being told by an environment variable.
+WTF_EXPORT_PRIVATE bool processRunsInAppContainer();
+#endif
 
 #if USE(CF)
 WTF_EXPORT_PRIVATE RetainPtr<CFURLRef> pathAsURL(const String&);

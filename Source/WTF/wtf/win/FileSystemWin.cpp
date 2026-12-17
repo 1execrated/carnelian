@@ -215,6 +215,51 @@ String roamingUserSpecificStorageDirectory()
     return cachedStorageDirectory(CSIDL_APPDATA);
 }
 
+bool processRunsInAppContainer()
+{
+    // One token query, no allocation: TokenIsAppContainer is what the kernel uses to decide whether the token has an
+    // appcontainer sid, and it is true for the web process when ProcessLauncherWin put it in one.
+    auto token = GetCurrentProcessToken();
+    DWORD isAppContainer = 0;
+    DWORD returned = 0;
+    if (!GetTokenInformation(token, TokenIsAppContainer, &isAppContainer, sizeof(isAppContainer), &returned))
+        return false;
+    return isAppContainer;
+}
+
+std::optional<String> volumeRootPath(const String& path)
+{
+    // "X:\anything" becomes "X:\", "\\server\share\anything" becomes "\\server\share", nothing else. No file is
+    // opened and no mount point is resolved: this is the answer filesHaveSameVolume() falls back to when the
+    // process may not read the files at all.
+    if (path.length() < 3)
+        return std::nullopt;
+
+    if (path[0] == '\\' && path[1] == '\\') {
+        // UNC: the share is the volume
+        unsigned index = 2;
+        unsigned separators = 0;
+        while (index < path.length()) {
+            if (path[index] == '\\') {
+                if (++separators == 2)
+                    break;
+            }
+            ++index;
+        }
+        if (separators < 2 || index <= 2)
+            return std::nullopt;
+        return path.left(index);
+    }
+
+    if (!isASCIIAlpha(path[0]) || path[1] != ':')
+        return std::nullopt;
+
+    StringBuilder root;
+    root.append(path.left(2));
+    root.append(FileSystem::pathSeparator);
+    return root.toString();
+}
+
 std::optional<int32_t> getFileDeviceId(const String& fsFile)
 {
     auto handle = openFile(fsFile, FileOpenMode::Read);

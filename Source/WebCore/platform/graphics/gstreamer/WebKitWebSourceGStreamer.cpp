@@ -41,7 +41,6 @@
 #include <wtf/RunLoop.h>
 #include <wtf/Scope.h>
 #include <wtf/TZoneMallocInlines.h>
-#include <wtf/glib/GLibExtras.h>
 #include <wtf/glib/GMallocString.h>
 #include <wtf/glib/GThreadSafeWeakPtr.h>
 #include <wtf/glib/WTFGType.h>
@@ -50,13 +49,16 @@
 
 using namespace WebCore;
 
-// Keep at most 20MiB buffered. When this threshold is reached,
-// the download task is paused.
-#define HIGH_QUEUE_THRESHOLD 20 * 1024 * 1024
+// Never pause download of media resources smaller than 2MiB.
+#define SMALL_MEDIA_RESOURCE_MAX_SIZE 2 * 1024 * 1024
 
-// Keep at least 2MiB buffered. When this threshold is reached,
-// the download task resumes.
-#define LOW_QUEUE_THRESHOLD 2 * 1024 * 1024
+// Keep at most 2% of the full, non-small, media resource buffered. When this
+// threshold is reached, the download task is paused.
+#define HIGH_QUEUE_FACTOR_THRESHOLD 0.02
+
+// Keep at least 20% of maximum queue size buffered. When this threshold is
+// reached, the download task resumes.
+#define LOW_QUEUE_FACTOR_THRESHOLD 0.2
 
 struct WebKitWebSrcPrivate {
 
@@ -67,7 +69,7 @@ struct WebKitWebSrcPrivate {
 
     // Configuration of the element (properties set by the user of WebKitWebSrc):
     // They can only change when state < PAUSED.
-    UTF8CString originalURI;
+    CString originalURI;
     bool keepAlive { false };
     GUniquePtr<GstStructure> extraHeaders;
     bool compress { false };
@@ -85,7 +87,7 @@ struct WebKitWebSrcPrivate {
 
         // Properties initially empty, but set once the first HTTP response arrives:
         bool wasResponseReceived { false };
-        UTF8CString redirectedURI;
+        CString redirectedURI;
         bool didPassAccessControlCheck { false };
         std::optional<uint64_t> size;
         bool isSeekable { false };
@@ -286,7 +288,7 @@ static void webkitWebSrcReset([[maybe_unused]] WebKitWebSrc* src, DataMutexLocke
     // Soft reset is done during flushes. In these, we preserve the seek target.
     if (resetType == ResetType::Hard) {
         members->didPassAccessControlCheck = false;
-        members->redirectedURI = UTF8CString();
+        members->redirectedURI = CString();
         members->isSeekable = false;
         members->size = { };
         members->requestedPosition = 0;
@@ -346,11 +348,11 @@ static void webKitWebSrcGetProperty(GObject* object, guint propID, GValue* value
 
     switch (propID) {
     case WEBKIT_WEBSRC_PROP_LOCATION:
-        gValueSetString(value, priv->originalURI);
+        g_value_set_string(value, priv->originalURI.data());
         break;
     case WEBKIT_WEBSRC_PROP_RESOLVED_LOCATION: {
         DataMutexLocker members { priv->dataMutex };
-        gValueSetString(value, members->redirectedURI.isNull() ? priv->originalURI : members->redirectedURI);
+        g_value_set_string(value, members->redirectedURI.isNull() ? priv->originalURI.data() : members->redirectedURI.data());
         break;
     }
     case WEBKIT_WEBSRC_PROP_KEEP_ALIVE:
@@ -363,7 +365,7 @@ static void webKitWebSrcGetProperty(GObject* object, guint propID, GValue* value
         g_value_set_boolean(value, priv->compress);
         break;
     case WEBKIT_WEBSRC_PROP_METHOD:
-        gValueSetString(value, priv->httpMethod);
+        g_value_set_string(value, priv->httpMethod.utf8());
         break;
     default:
         G_OBJECT_WARN_INVALID_PROPERTY_ID(object, propID, pspec);
@@ -393,9 +395,9 @@ static void restartLoaderIfNeeded(WebKitWebSrc* src, DataMutexLocker<WebKitWebSr
     }
 
     GST_TRACE_OBJECT(src, "is download suspended %s, does have EOS %s, does have size %s, is seekable %s, size %" G_GUINT64_FORMAT
-        , boolForPrinting(members->isDownloadSuspended), boolForPrinting(members->doesHaveEOS), boolForPrinting(members->size.has_value())
-        , boolForPrinting(members->isSeekable), members->size.value_or(-1));
-    if (members->doesHaveEOS || !members->isSeekable) {
+        " (min %u)", boolForPrinting(members->isDownloadSuspended), boolForPrinting(members->doesHaveEOS), boolForPrinting(members->size.has_value())
+        , boolForPrinting(members->isSeekable), members->size.value_or(-1), SMALL_MEDIA_RESOURCE_MAX_SIZE);
+    if (members->doesHaveEOS || !members->size || !members->isSeekable || *members->size <= SMALL_MEDIA_RESOURCE_MAX_SIZE) {
         GST_TRACE_OBJECT(src, "download cannot be stopped/restarted");
         return;
     }
@@ -406,9 +408,9 @@ static void restartLoaderIfNeeded(WebKitWebSrc* src, DataMutexLocker<WebKitWebSr
     }
 
     size_t queueSize = gst_adapter_available(members->adapter.get());
-    GST_TRACE_OBJECT(src, "queue size %zu (min %d)", queueSize, LOW_QUEUE_THRESHOLD);
+    GST_TRACE_OBJECT(src, "queue size %zu (min %1.0f)", queueSize, *members->size * HIGH_QUEUE_FACTOR_THRESHOLD * LOW_QUEUE_FACTOR_THRESHOLD);
 
-    if (queueSize >= LOW_QUEUE_THRESHOLD) {
+    if (queueSize >= *members->size * HIGH_QUEUE_FACTOR_THRESHOLD * LOW_QUEUE_FACTOR_THRESHOLD) {
         GST_TRACE_OBJECT(src, "queue size above low watermark, not restarting download");
         return;
     }
@@ -430,17 +432,20 @@ static void stopLoaderIfNeeded([[maybe_unused]] WebKitWebSrc* src, DataMutexLock
         return;
     }
 
-    GST_TRACE_OBJECT(src, "is download suspended %s, does have size %s, is seekable %s, size %" G_GUINT64_FORMAT
-        , boolForPrinting(members->isDownloadSuspended), boolForPrinting(members->size.has_value()), boolForPrinting(members->isSeekable), members->size.value_or(-1));
+    GST_TRACE_OBJECT(src, "is download suspended %s, does have size %s, is seekable %s, size %" G_GUINT64_FORMAT " (min %u)"
+        , boolForPrinting(members->isDownloadSuspended), boolForPrinting(members->size.has_value()), boolForPrinting(members->isSeekable), members->size.value_or(-1)
+        , SMALL_MEDIA_RESOURCE_MAX_SIZE);
+    if (!members->size)
+        return;
 
-    if (!members->isSeekable) {
+    if (!members->isSeekable || members->size <= SMALL_MEDIA_RESOURCE_MAX_SIZE) {
         GST_TRACE_OBJECT(src, "download cannot be stopped/restarted");
         return;
     }
 
     size_t queueSize = gst_adapter_available(members->adapter.get());
-    GST_TRACE_OBJECT(src, "queue size %zu (max %d)", queueSize, HIGH_QUEUE_THRESHOLD);
-    if (queueSize <= HIGH_QUEUE_THRESHOLD) {
+    GST_TRACE_OBJECT(src, "queue size %zu (max %1.0f)", queueSize, *members->size * HIGH_QUEUE_FACTOR_THRESHOLD);
+    if (queueSize <= *members->size * HIGH_QUEUE_FACTOR_THRESHOLD) {
         GST_TRACE_OBJECT(src, "queue size under high watermark, not stopping download");
         return;
     }
@@ -621,8 +626,8 @@ static void webKitWebSrcMakeRequest(WebKitWebSrc* src, DataMutexLocker<WebKitWeb
     ASSERT(!priv->originalURI.isNull());
     ASSERT(members->requestedPosition != members->stopPosition);
 
-    GST_DEBUG_OBJECT(src, "Posting task to request R%u %s requestedPosition=%" G_GUINT64_FORMAT " stopPosition=%" G_GUINT64_FORMAT, members->requestNumber, priv->originalURI, members->requestedPosition, members->stopPosition);
-    URL url { String(priv->originalURI.span()) };
+    GST_DEBUG_OBJECT(src, "Posting task to request R%u %s requestedPosition=%" G_GUINT64_FORMAT " stopPosition=%" G_GUINT64_FORMAT, members->requestNumber, priv->originalURI.data(), members->requestedPosition, members->stopPosition);
+    URL url { String(byteCast<char8_t>(unsafeSpan(priv->originalURI.data()))) };
 
     ResourceRequest request(WTF::move(url));
     request.setAllowCookies(true);
@@ -784,10 +789,10 @@ static gboolean webKitWebSrcQuery(GstBaseSrc* baseSrc, GstQuery* query)
     gboolean result = FALSE;
 
     if (GST_QUERY_TYPE(query) == GST_QUERY_URI) {
-        gst_query_set_uri(query, priv->originalURI.legacyCStringPointer());
+        gst_query_set_uri(query, priv->originalURI.data());
         DataMutexLocker members { src->priv->dataMutex };
         if (!members->redirectedURI.isNull())
-            gst_query_set_uri_redirection(query, members->redirectedURI.legacyCStringPointer());
+            gst_query_set_uri_redirection(query, members->redirectedURI.data());
         result = TRUE;
     }
 
@@ -869,9 +874,27 @@ static gboolean webKitWebSrcUnLockStop(GstBaseSrc* baseSrc)
     return TRUE;
 }
 
+// a file url is served by this source only when asked for, for the same reason the protocol list has it behind the
+// same switch: filesrc opens the file in the web process, which a sandboxed web process may not be allowed to do, and
+// the loader fetches it through the network process instead (issues.md 44).
+static bool serveFileUrlsThroughLoader()
+{
+    // automatic where it matters: a web process in an appcontainer may not open a local video file itself, so the
+    // loader (and therefore the network process) fetches it. the environment variable forces the same path on a
+    // machine that is not sandboxed, which is how the gate tests it and how a user can compare the two.
+    static const bool enabled = getenv("WEBKIT_GST_WEBSRC_FOR_FILE") || FileSystem::processRunsInAppContainer();
+    return enabled;
+}
+
+static bool serveFileUrlsThroughLoader();
+
 static bool urlHasSupportedProtocol(const URL& url)
 {
-    return url.isValid() && url.protocolIsInHTTPFamilyOrBlob();
+    if (!url.isValid())
+        return false;
+    if (url.protocolIsInHTTPFamily() || url.protocolIsBlob())
+        return true;
+    return url.protocolIsFile() && serveFileUrlsThroughLoader();
 }
 
 // uri handler interface
@@ -883,8 +906,15 @@ static GstURIType webKitWebSrcUriGetType(GType)
 
 const gchar* const* webKitWebSrcGetProtocols(GType)
 {
-    static std::array<const char*, 4> protocols { "http", "https", "blob" };
-    return protocols.data();
+    // http, https and blob are what this source has always served. file is added only when asked for, because a
+    // file url served here goes through the media resource loader - the network process - instead of filesrc in
+    // the web process. that is the difference that lets a web process in an appcontainer play a local video it is
+    // not allowed to open itself (issues.md 44), and it is opt-in because it is a different path: the loader
+    // applies the page's own file access rules to the request, filesrc does not. registered at
+    // GST_RANK_PRIMARY + 100, so websrc wins over filesrc whenever it offers the scheme.
+    static const std::array<const char*, 5> protocolsWithFile { "http", "https", "blob", "file" };
+    static const std::array<const char*, 4> protocolsWithoutFile { "http", "https", "blob" };
+    return serveFileUrlsThroughLoader() ? protocolsWithFile.data() : protocolsWithoutFile.data();
 }
 
 static URL convertPlaybinURI(String&& uriString)
@@ -895,7 +925,7 @@ static URL convertPlaybinURI(String&& uriString)
 static gchar* webKitWebSrcGetUri(GstURIHandler* handler)
 {
     WebKitWebSrc* src = WEBKIT_WEB_SRC(handler);
-    gchar* ret = gStrdup(src->priv->originalURI);
+    gchar* ret = g_strdup(src->priv->originalURI.data());
     return ret;
 }
 
@@ -909,7 +939,7 @@ static gboolean webKitWebSrcSetUri(GstURIHandler* handler, const gchar* uri, GEr
         return FALSE;
     }
 
-    priv->originalURI = UTF8CString();
+    priv->originalURI = CString();
     if (!uri)
         return TRUE;
 
@@ -1047,15 +1077,15 @@ void CachedResourceStreamingClient::responseReceived(PlatformMediaResource&, con
 
     GUniquePtr<GstStructure> httpHeaders(gst_structure_new_empty("http-headers"));
 
-    gstStructureSet(httpHeaders.get(), "uri", G_TYPE_STRING, priv->originalURI,
-        "http-status-code", G_TYPE_UINT, response.httpStatusCode());
+    gst_structure_set(httpHeaders.get(), "uri", G_TYPE_STRING, priv->originalURI.data(),
+        "http-status-code", G_TYPE_UINT, response.httpStatusCode(), nullptr);
     if (!members->redirectedURI.isNull())
-        gstStructureSet(httpHeaders.get(), "redirection-uri", G_TYPE_STRING, members->redirectedURI);
+        gst_structure_set(httpHeaders.get(), "redirection-uri", G_TYPE_STRING, members->redirectedURI.data(), nullptr);
 
     // Pack request headers in the http-headers structure.
     GUniquePtr<GstStructure> headers(gst_structure_new_empty("request-headers"));
     for (const auto& header : m_request.httpHeaderFields())
-        gstStructureSet(headers.get(), header.key.utf8(), G_TYPE_STRING, header.value.utf8());
+        gst_structure_set(headers.get(), header.key.utf8().data(), G_TYPE_STRING, header.value.utf8().data(), nullptr);
     GST_DEBUG_OBJECT(src.get(), "R%u: Request headers going downstream: %" GST_PTR_FORMAT, m_requestNumber, headers.get());
     gst_structure_set(httpHeaders.get(), "request-headers", GST_TYPE_STRUCTURE, headers.get(), nullptr);
 
@@ -1063,9 +1093,9 @@ void CachedResourceStreamingClient::responseReceived(PlatformMediaResource&, con
     headers.reset(gst_structure_new_empty("response-headers"));
     for (const auto& header : response.httpHeaderFields()) {
         if (auto convertedValue = parseIntegerAllowingTrailingJunk<uint64_t>(header.value))
-            gstStructureSet(headers.get(), header.key.utf8(), G_TYPE_UINT64, *convertedValue);
+            gst_structure_set(headers.get(), header.key.utf8().data(), G_TYPE_UINT64, *convertedValue, nullptr);
         else
-            gstStructureSet(headers.get(), header.key.utf8(), G_TYPE_STRING, header.value.utf8());
+            gst_structure_set(headers.get(), header.key.utf8().data(), G_TYPE_STRING, header.value.utf8().data(), nullptr);
     }
     GST_DEBUG_OBJECT(src.get(), "R%u: Response headers going downstream: %" GST_PTR_FORMAT, m_requestNumber, headers.get());
     gst_structure_set(httpHeaders.get(), "response-headers", GST_TYPE_STRUCTURE, headers.get(), nullptr);
@@ -1094,7 +1124,7 @@ void CachedResourceStreamingClient::responseReceived(PlatformMediaResource&, con
         GST_DEBUG_OBJECT(src.get(), "R%u: Range request succeeded", m_requestNumber);
     }
 
-    members->isSeekable = length > 0 && g_ascii_strcasecmp("none", response.httpHeaderField(HTTPHeaderName::AcceptRanges).utf8().legacyCStringPointer());
+    members->isSeekable = length > 0 && g_ascii_strcasecmp("none", response.httpHeaderField(HTTPHeaderName::AcceptRanges).utf8().data());
 
     GST_DEBUG_OBJECT(src.get(), "R%u: Size: %" G_GUINT64_FORMAT ", isSeekable: %s", m_requestNumber, length, boolForPrinting(members->isSeekable));
     if (length > 0)
@@ -1108,8 +1138,8 @@ void CachedResourceStreamingClient::responseReceived(PlatformMediaResource&, con
         caps = adoptGRef(gst_caps_new_simple("application/x-icy", "metadata-interval", G_TYPE_INT, *metadataInterval, nullptr));
 
         String contentType = response.httpHeaderField(HTTPHeaderName::ContentType);
-        GST_DEBUG_OBJECT(src.get(), "R%u: Response ContentType: %s", m_requestNumber, contentType.utf8());
-        gst_caps_set_simple(caps.get(), "content-type", G_TYPE_STRING, contentType.utf8().legacyCStringPointer(), nullptr);
+        GST_DEBUG_OBJECT(src.get(), "R%u: Response ContentType: %s", m_requestNumber, contentType.utf8().data());
+        gst_caps_set_simple(caps.get(), "content-type", G_TYPE_STRING, contentType.utf8().data(), nullptr);
     }
     if (caps) {
         GST_DEBUG_OBJECT(src.get(), "R%u: Set caps to %" GST_PTR_FORMAT, m_requestNumber, caps.get());
@@ -1221,7 +1251,7 @@ void CachedResourceStreamingClient::accessControlCheckFailed(PlatformMediaResour
     if (members->requestNumber != m_requestNumber)
         return;
 
-    GST_ELEMENT_ERROR(src.get(), RESOURCE, READ, ("R%u: %s", m_requestNumber, error.localizedDescription().utf8().legacyCStringPointer()), (nullptr));
+    GST_ELEMENT_ERROR(src.get(), RESOURCE, READ, ("R%u: %s", m_requestNumber, error.localizedDescription().utf8().data()), (nullptr));
     members->doesHaveEOS = true;
     members->responseCondition.notifyOne();
 }
@@ -1238,10 +1268,10 @@ void CachedResourceStreamingClient::loadFailed(PlatformMediaResource&, const Res
         return;
 
     if (!error.isCancellation()) {
-        GST_ERROR_OBJECT(src.get(), "R%u: Have failure: %s", m_requestNumber, error.localizedDescription().utf8());
-        GST_ELEMENT_ERROR(src.get(), RESOURCE, FAILED, ("R%u: %s", m_requestNumber, error.localizedDescription().utf8().legacyCStringPointer()), (nullptr));
+        GST_ERROR_OBJECT(src.get(), "R%u: Have failure: %s", m_requestNumber, error.localizedDescription().utf8().data());
+        GST_ELEMENT_ERROR(src.get(), RESOURCE, FAILED, ("R%u: %s", m_requestNumber, error.localizedDescription().utf8().data()), (nullptr));
     } else
-        GST_LOG_OBJECT(src.get(), "R%u: Request cancelled: %s", m_requestNumber, error.localizedDescription().utf8());
+        GST_LOG_OBJECT(src.get(), "R%u: Request cancelled: %s", m_requestNumber, error.localizedDescription().utf8().data());
 
     members->doesHaveEOS = true;
     members->responseCondition.notifyOne();

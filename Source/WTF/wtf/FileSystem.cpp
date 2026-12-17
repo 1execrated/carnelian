@@ -263,15 +263,26 @@ bool filesHaveSameVolume(const String& fileA, const String& fileB)
     if (fileA.isNull() || fileB.isNull())
         return false;
 
-    bool result = false;
-
     auto fileADev = getFileDeviceId(fileA);
     auto fileBDev = getFileDeviceId(fileB);
 
     if (fileADev && fileBDev)
-        result = (fileADev == fileBDev);
+        return fileADev == fileBDev;
 
-    return result;
+#if PLATFORM(WIN)
+    // The probe above opens both files to read their volume serial numbers, and a sandboxed web process may not open
+    // an arbitrary path: in the appcontainer the open fails for both, filesHaveSameVolume() answers false,
+    // SecurityOrigin::canDisplay() then refuses a local url from a local page, and no media engine is ever selected
+    // for a file:// video - networkState 3, empty currentSrc, not one request for the file (issues.md 44). The volume
+    // root answers the same question without reading anything. When both files are readable the serial numbers still
+    // win, which is what catches a folder mounted from another volume.
+    auto rootA = volumeRootPath(fileA);
+    auto rootB = volumeRootPath(fileB);
+    if (rootA && rootB)
+        return equalIgnoringASCIICase(*rootA, *rootB);
+#endif
+
+    return false;
 }
 
 #if !PLATFORM(MAC)

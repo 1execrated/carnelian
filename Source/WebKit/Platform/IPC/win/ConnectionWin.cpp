@@ -372,8 +372,21 @@ void Connection::EventListener::close()
     m_handler = Function<void()>();
 }
 
+// The pair a sandboxed process cannot make itself. Set once at startup by the child that needs it.
+static std::optional<Connection::ConnectionPairProvider> connectionPairProvider;
+
+void Connection::setConnectionPairProvider(ConnectionPairProvider&& provider)
+{
+    connectionPairProvider = WTF::move(provider);
+}
+
 std::optional<Connection::ConnectionIdentifierPair> Connection::createConnectionIdentifierPair()
 {
+    if (connectionPairProvider) {
+        if (auto pair = (*connectionPairProvider)())
+            return pair;
+        LOG_ERROR("The connection pair provider did not deliver a pair, creating one here");
+    }
     HANDLE serverIdentifier;
     HANDLE clientIdentifier;
     if (!createServerAndClientIdentifiers(serverIdentifier, clientIdentifier)) {

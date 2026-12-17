@@ -447,6 +447,16 @@ public:
     };
     static std::optional<ConnectionIdentifierPair> createConnectionIdentifierPair();
 
+#if OS(WINDOWS)
+    // A pair has to be created before either end can be used: CreateNamedPipe in the process that wants to talk,
+    // then its client end. That call is denied to an appcontainer (error 5, findings.md "the wall the sandbox
+    // actually hits"), so a sandboxed process asks a process outside the sandbox for the pair instead. A provider
+    // returns both ends; the caller keeps the server one and hands the client one on as it always did. An empty
+    // provider, or one that fails, falls back to creating the pair locally.
+    using ConnectionPairProvider = Function<std::optional<ConnectionIdentifierPair>()>;
+    static void setConnectionPairProvider(ConnectionPairProvider&&);
+#endif
+
     ~Connection();
 
     Client* client() const { return m_client.get(); }

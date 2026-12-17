@@ -35,6 +35,10 @@ messages -> WebProcessProxy WantsDispatchMessage {
 
     GetNetworkProcessConnection() -> (struct WebKit::NetworkProcessConnectionInfo connectionInfo) Synchronous
 
+    // A child in an appcontainer cannot create a named pipe (findings.md, "the wall the sandbox actually hits"),
+    // so it asks for both ends of a pair here and is given them, pushed into its own handle table.
+    CreateConnectionPair() -> (std::optional<IPC::ConnectionHandle> server, std::optional<IPC::ConnectionHandle> client) Synchronous
+
     WaitForSharedPreferencesForWebProcessToSync(uint64_t sharedPreferencesVersion) -> (bool success) Synchronous
 
 #if ENABLE(GPU_PROCESS)

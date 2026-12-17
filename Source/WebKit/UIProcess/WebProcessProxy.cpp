@@ -1551,6 +1551,21 @@ bool WebProcessProxy::fullKeyboardAccessEnabled()
 }
 #endif // !PLATFORM(COCOA)
 
+void WebProcessProxy::createConnectionPair(CompletionHandler<void(std::optional<IPC::ConnectionHandle>&&, std::optional<IPC::ConnectionHandle>&&)>&& completionHandler)
+{
+    // A child in an appcontainer cannot call CreateNamedPipe (error 5), so the pair it needs to talk to the gpu
+    // process or to open a rendering backend stream is created here, outside the sandbox, and both ends are
+    // pushed into the child by the reply encoder.
+    auto pair = IPC::Connection::createConnectionIdentifierPair();
+    if (!pair) {
+        RELEASE_LOG_ERROR(Process, "WebProcessProxy::createConnectionPair: the pair could not be created");
+        completionHandler(std::nullopt, std::nullopt);
+        return;
+    }
+    RELEASE_LOG(Process, "WebProcessProxy::createConnectionPair: created a pair for pid %d", processID());
+    completionHandler(IPC::ConnectionHandle { Win32Handle::adopt(pair->server.handle) }, WTF::move(pair->client));
+}
+
 void WebProcessProxy::getNetworkProcessConnection(CompletionHandler<void(NetworkProcessConnectionInfo&&)>&& reply)
 {
     MESSAGE_CHECK_COMPLETION(!m_isPrintProcess, reply({ }));

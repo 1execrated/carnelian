@@ -791,6 +791,10 @@ private:
     
     void getNetworkProcessConnection(CompletionHandler<void(NetworkProcessConnectionInfo&&)>&&);
 
+    // Both ends of an ipc pair, for a child that is not allowed to create one (an appcontainer cannot call
+    // CreateNamedPipe). The handles are pushed into the asking child by the reply.
+    void createConnectionPair(CompletionHandler<void(std::optional<IPC::ConnectionHandle>&&, std::optional<IPC::ConnectionHandle>&&)>&&);
+
 #if ENABLE(GPU_PROCESS)
     void createGPUProcessConnection(GPUProcessConnectionIdentifier, IPC::Connection::Handle&&);
     void gpuProcessConnectionDidBecomeUnresponsive(GPUProcessConnectionIdentifier);

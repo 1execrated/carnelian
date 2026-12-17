@@ -465,6 +465,10 @@ void Connection::dispatchMessageReceiverMessage(MessageReceiverType& messageRece
 
         if (decoder->isSyncMessage()) {
             auto replyEncoder = makeUniqueRef<Encoder>(MessageName::SyncMessageReply, decoder->syncRequestID().toUInt64());
+#if OS(WINDOWS)
+            // same reason as dispatchSyncMessage: the reply is what carries a handle to the peer
+            HandOff handOff { remoteProcessIdentifier() };
+#endif
             messageReceiver.didReceiveSyncMessage(*this, decoder.get(), replyEncoder);
             // If the message was not handled or handler tried to decode and marked it invalid, reply with
             // cancel message. For more info, see Connection:dispatchSyncMessage.
@@ -1455,6 +1459,11 @@ void Connection::dispatchSyncMessage(Decoder& decoder)
     });
 
     UniqueRef replyEncoder = makeUniqueRef<Encoder>(MessageName::SyncMessageReply, decoder.syncRequestID().toUInt64());
+#if OS(WINDOWS)
+    // The reply is encoded by the handler below, and it is the reply that carries a handle back to a sandboxed
+    // child (the network connection, a brokered pair), so the push target has to be set for its whole life.
+    HandOff handOff { remoteProcessIdentifier() };
+#endif
     if (decoder.messageName() == MessageName::WrappedAsyncMessageForTesting) {
         if (m_fullySynchronousModeIsAllowedForTesting) {
             std::unique_ptr<Decoder> unwrappedDecoder = Decoder::unwrapForTesting(decoder);

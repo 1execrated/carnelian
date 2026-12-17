@@ -109,7 +109,25 @@ static LONG WINAPI childCrashLogFilter(EXCEPTION_POINTERS* info)
             if (lineFromAddr && lineFromAddr(::GetCurrentProcess(), reinterpret_cast<DWORD64>(frames[i]), &lineDisplacement, &line))
                 snprintf(lineText, sizeof lineText, "%s:%lu", line.FileName, static_cast<unsigned long>(line.LineNumber));
         }
-        fprintf(file, "  #%02u %p %s %s\n", i, frames[i], symbolText, lineText);
+        // a frame with no symbol is still a frame: name the image that owns the address and the offset into it, so
+        // the log can be symbolized offline against the pdb files instead of printing a column of question marks
+        // nobody can use. VirtualQuery identifies the allocation, and MEM_IMAGE plus GetModuleFileName names it.
+        char imageText[128] = "?";
+        if (!haveSymbols || !strcmp(symbolText, "?")) {
+            MEMORY_BASIC_INFORMATION memoryInfo { };
+            if (::VirtualQuery(frames[i], &memoryInfo, sizeof memoryInfo) == sizeof memoryInfo) {
+                if (memoryInfo.Type == MEM_IMAGE && memoryInfo.AllocationBase) {
+                    char moduleName[MAX_PATH] = { 0 };
+                    if (::GetModuleFileNameA(static_cast<HMODULE>(memoryInfo.AllocationBase), moduleName, MAX_PATH)) {
+                        const char* leaf = strrchr(moduleName, '\\');
+                        snprintf(imageText, sizeof imageText, "%s+0x%llx", leaf ? leaf + 1 : moduleName,
+                            static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(frames[i]) - reinterpret_cast<uintptr_t>(memoryInfo.AllocationBase)));
+                    }
+                } else
+                    snprintf(imageText, sizeof imageText, "anon+0x%llx", static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(frames[i]) - reinterpret_cast<uintptr_t>(memoryInfo.AllocationBase)));
+            }
+        }
+        fprintf(file, "  #%02u %p %s %s\n", i, frames[i], strcmp(symbolText, "?") ? symbolText : imageText, lineText);
     }
     fflush(file);
     fclose(file);

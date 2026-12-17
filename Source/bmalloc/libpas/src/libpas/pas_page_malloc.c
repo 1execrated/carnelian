@@ -137,9 +137,68 @@ static void virtual_query_checked(void* ptr, MEMORY_BASIC_INFORMATION* memInfo)
     PAS_ASSERT(memInfo->RegionSize > 0);
 }
 
+/* --- who commits the big regions (M:/plan/issues.md 41) ---------------------------------------------------
+ *
+ * Every process in the tree carries ~200 mb of private committed memory that it never writes, the same 128-ish mb
+ * and ~62 mb regions in the shell, the network process, the gpu process and the web process - including two that
+ * have no page and no renderer at all. The region is there 0.4 s after process start, so it is initialization.
+ * WTF's OSAllocator was the first suspect and was ruled out empirically: with a >= 8 mb trace at
+ * tryReserveAndCommit/commit/tryProtect, a full run wrote no line at all, while the region was present. This is the
+ * next choke point - libpas allocates its own pages - and it is the same instrument: one line per allocation of
+ * 8 mb or more, with the stack printed as image + offset so M:/tmp/symframes.py resolves it against the shipped
+ * pdbs. Opt-in only: no WEBKIT_TRACE_DIR, nothing opens and nothing is written.
+ * ------------------------------------------------------------------------------------------------------------ */
+#include <stdlib.h>
+#include <wchar.h>
+
+#define PAS_TRACE_LARGE_VIRTUAL_ALLOC_BYTES (8u * 1024u * 1024u)
+static void pas_trace_large_virtual_alloc(DWORD allocation_type, SIZE_T size, LPVOID requested, void* result)
+{
+    const char* directory;
+    char path[1024];
+    FILE* file;
+    void* frames[20];
+    USHORT count;
+    USHORT i;
+
+    if (size < PAS_TRACE_LARGE_VIRTUAL_ALLOC_BYTES)
+        return;
+    directory = getenv("WEBKIT_TRACE_DIR");
+    if (!directory || !*directory)
+        return;
+    snprintf(path, sizeof(path), "%s/%s.txt", directory, "largevirtualalloc");
+    file = fopen(path, "a");
+    if (!file)
+        return;
+    count = RtlCaptureStackBackTrace(2, 20, frames, NULL);
+    fprintf(file, "%s bytes=%zu at=%p -> %p pid=%lu frames=%u\n",
+        (allocation_type & MEM_COMMIT) ? "commit" : "reserve", (size_t)size, requested, result,
+        (unsigned long)GetCurrentProcessId(), (unsigned)count);
+    for (i = 0; i < count; ++i) {
+        MEMORY_BASIC_INFORMATION memInfo;
+        char module[64];
+        unsigned long long offset;
+        strcpy(module, "anon");
+        offset = 0;
+        if (VirtualQuery(frames[i], &memInfo, sizeof(memInfo)) == sizeof(memInfo) && memInfo.AllocationBase) {
+            wchar_t wide[MAX_PATH];
+            offset = (unsigned long long)((char*)frames[i] - (char*)memInfo.AllocationBase);
+            if (GetModuleFileNameW((HMODULE)memInfo.AllocationBase, wide, MAX_PATH)) {
+                /* the basename only: 0x5c is the reverse solidus, written as a number so this file needs no
+                   escaped character literal */
+                const wchar_t* base = wcsrchr(wide, 0x5c);
+                WideCharToMultiByte(CP_UTF8, 0, base ? base + 1 : wide, -1, module, sizeof(module), NULL, NULL);
+            }
+        }
+        fprintf(file, "  #%u %p %s+0x%llx\n", (unsigned)i, frames[i], module, offset);
+    }
+    fclose(file);
+}
+
 static void* virtual_alloc_with_retry(LPVOID ptr, SIZE_T size, DWORD allocation_type, DWORD protection)
 {
     void* result = VirtualAlloc(ptr, size, allocation_type, protection);
+    pas_trace_large_virtual_alloc(allocation_type, size, ptr, result);
     if (PAS_LIKELY(result))
         return result;
 

@@ -51,7 +51,23 @@ struct pas_expendable_memory {
     pas_expendable_memory_state states[1];
 };
 
-#define PAS_EXPENDABLE_MEMORY_PAGE_SIZE 16384llu
+/* One state entry per page, and one header page of state entries - so this number decides the *smallest block* that
+   expendable memory can hand out, by construction:
+
+       payload = ((PAS_LARGE_EXPENDABLE_MEMORY_HEADER_SIZE - offsetof(states)) / sizeof(state)) * PAGE_SIZE
+
+   At 16384 the header page describes 2046 pages and the smallest large block is 31.97 mb, which is 32 mb of commit
+   charge per block, per process, committed up front at heap activation and about 1 percent written
+   (M:/plan/issues.md 42: 3 blocks per process, 640 mb across a five-process tree on a blank tab). At 4096 the same
+   header describes 510 pages and the smallest block is 2.0 mb, so the same demand costs about a sixteenth of the commit
+   charge, and the static asserts below still hold (alignment 2097152 > payload 2088960 > total 2093056 - the alignment
+   is what bounds the granularity, so this is not free to shrink further without changing that relation).
+
+   The price is 4x more state entries for the same payload, i.e. 4x more commit/decommit transitions while the scavenger
+   walks them - the mechanism that makes expendable memory cheap to give back under pressure. That is why this is a policy
+   change with a number attached rather than a correction: the acceptance run is /m/tmp/regionscan2.ps1 on a live process
+   plus the traced commit of one about:blank run (1330 mb at 16384), and the gate suite has to stay green. */
+#define PAS_EXPENDABLE_MEMORY_PAGE_SIZE 4096llu
 
 PAS_API extern pas_expendable_memory_state_version pas_expendable_memory_version_counter;
 

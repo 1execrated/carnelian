@@ -37,6 +37,8 @@
 #include <dbghelp.h>
 #include <sddl.h>
 #include <userenv.h>
+#include <winternl.h>
+#include <cwchar>
 #include <wtf/NeverDestroyed.h>
 #include <wtf/RunLoop.h>
 #include <wtf/text/StringBuilder.h>
@@ -280,6 +282,115 @@ static void grantHandleTransfersForContainerChild(PSID containerSid, HANDLE just
         grantContainerHandleTransfer(justLaunched, containerSid);
 }
 
+// issue 50: the loader searches the inherited DllPath after the exe's folder and before system32, and the kernel
+// hands each child a DllPath cached from its parent's creation rather than the parent's current PEB value - measured
+// with M:/tmp/scrubspawn.exe: scrubbing the parent's PEB does not change what the child inherits, and neither does
+// passing an explicit clean environment block, but writing the CHILD's PEB while it is still suspended does (the
+// child's bare-name LoadLibrary("dbghelp.dll") then resolves from system32 instead of the inherited directory).
+// on this box every process descends from the vibe app server, whose inherited DllPath is its private python
+// `_internal` directory, which carries its own dbghelp.dll, D3DCOMPILER_47.dll, VCRUNTIME140.dll, sqlite3.dll,
+// libffi-8.dll, python3.dll - different bytes from the system copies (md5-compared). so a bare-name load of any
+// name missing from the exe's folder silently loaded another application's copy, in the shell and in every
+// sandboxed child. the launcher therefore creates each child suspended, rewrites the child's DllPath in place to
+// name only places this project controls, and only then lets it run. the child exe's own folder is searched
+// before DllPath anyway (deploy.sh puts every runtime file there); system32 and the windows folder follow for
+// system dlls. the rewrite must stay inside the inherited buffer - see the measurement note in the function.
+static void scrubLaunchedProcessDllPath(HANDLE childProcess, const WCHAR* childExePath)
+{
+    typedef LONG(WINAPI* QueryInformationProcessFn)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+    HMODULE ntdll = ::GetModuleHandleW(L"ntdll.dll");
+    if (!ntdll || !childProcess || !childExePath)
+        return;
+    QueryInformationProcessFn query = reinterpret_cast<QueryInformationProcessFn>(
+        reinterpret_cast<void*>(::GetProcAddress(ntdll, "NtQueryInformationProcess")));
+    if (!query)
+        return;
+    PROCESS_BASIC_INFORMATION basic { };
+    ULONG needed = 0;
+    if (query(childProcess, ProcessBasicInformation, &basic, sizeof(basic), &needed) < 0 || !basic.PebBaseAddress) {
+        WTFLogAlways("ProcessLauncherWin: could not read the child peb to scrub its dll path");
+        return;
+    }
+    // x64 offsets: PEB+0x20 = ProcessParameters; params+0x50 = DllPath.Length, +0x52 MaximumLength, +0x58 Buffer.
+    ULONG_PTR peb = reinterpret_cast<ULONG_PTR>(basic.PebBaseAddress);
+    ULONG_PTR params = 0;
+    SIZE_T bytes = 0;
+    if (!::ReadProcessMemory(childProcess, reinterpret_cast<LPCVOID>(peb + 0x20), &params, sizeof(params), &bytes) || !params) {
+        WTFLogAlways("ProcessLauncherWin: could not read the child process parameters to scrub its dll path");
+        return;
+    }
+    USHORT length = 0, maximum = 0;
+    ULONG_PTR buffer = 0;
+    ::ReadProcessMemory(childProcess, reinterpret_cast<LPCVOID>(params + 0x50), &length, sizeof(length), &bytes);
+    ::ReadProcessMemory(childProcess, reinterpret_cast<LPCVOID>(params + 0x52), &maximum, sizeof(maximum), &bytes);
+    ::ReadProcessMemory(childProcess, reinterpret_cast<LPCVOID>(params + 0x58), &buffer, sizeof(buffer), &bytes);
+    WCHAR before[512] { };
+    if (buffer && length && length < sizeof(before))
+        ::ReadProcessMemory(childProcess, reinterpret_cast<LPCVOID>(buffer), before, length, &bytes);
+
+    WCHAR childDir[MAX_PATH] { };
+    size_t exeLength = wcslen(childExePath);
+    if (exeLength >= MAX_PATH)
+        return;
+    memcpy(childDir, childExePath, (exeLength + 1) * sizeof(WCHAR));
+    if (WCHAR* slash = wcsrchr(childDir, L'\\'))
+        *slash = 0;
+    WCHAR systemDir[MAX_PATH] { };
+    WCHAR windowsDir[MAX_PATH] { };
+    ::GetSystemDirectoryW(systemDir, MAX_PATH);
+    ::GetWindowsDirectoryW(windowsDir, MAX_PATH);
+
+    // issue 50, measured with M:/tmp/scrubrun.exe (logs in M:/logs/scrubrun-np-*.log): the new string must be
+    // written IN PLACE into the inherited buffer, updating only DllPath.Length. repointing DllPath.Buffer at a
+    // fresh VirtualAllocEx buffer - even with a byte-perfect readback of the new string, length and maximum -
+    // crashes the child during early loader init: av in ntdll!wcschr before the first file probe, exit
+    // 0xc0000005, reproducible on notepad.exe. the loader keeps a creation-time reference to the original
+    // buffer. writing in place loads normally and the scrub takes effect (zero probes into the old directory).
+    // so the string has to fit the inherited buffer; try progressively shorter lists, and if none fits log the
+    // inherited value loudly and let the child run (a short inherited path is already close to clean; the dirty
+    // case this fix exists for is a long path, which always leaves room).
+    WCHAR candidate[MAX_PATH * 3] { };
+    size_t candidateLength = 0;
+    auto buildCandidate = [&](std::initializer_list<const WCHAR*> parts) {
+        candidateLength = 0;
+        for (const WCHAR* part : parts) {
+            size_t partLength = wcslen(part);
+            if (!partLength)
+                continue;
+            if (candidateLength)
+                candidate[candidateLength++] = L';';
+            memcpy(candidate + candidateLength, part, partLength * sizeof(WCHAR));
+            candidateLength += partLength;
+        }
+        candidate[candidateLength] = 0;
+    };
+    // the exe's own folder is searched before DllPath anyway, so the fallbacks may drop it without losing cover.
+    const std::initializer_list<const WCHAR*> lists[] = {
+        { childDir, systemDir, windowsDir },
+        { systemDir, windowsDir },
+        { systemDir },
+    };
+    bool scrubbed = false;
+    for (auto& list : lists) {
+        buildCandidate(list);
+        SIZE_T needed = (candidateLength + 1) * sizeof(WCHAR);
+        if (needed > maximum)
+            continue;
+        SIZE_T written = 0;
+        USHORT newLength = static_cast<USHORT>(candidateLength * sizeof(WCHAR));
+        bool ok = ::WriteProcessMemory(childProcess, reinterpret_cast<LPVOID>(buffer), candidate, needed, &written) && written == needed;
+        ok = ok && ::WriteProcessMemory(childProcess, reinterpret_cast<LPVOID>(params + 0x50), &newLength, sizeof(newLength), &written);
+        if (ok) {
+            WTFLogAlways("ProcessLauncherWin: scrubbed the child's inherited dll path '%ls' -> '%ls' (issue 50)", before, candidate);
+            scrubbed = true;
+        } else
+            WTFLogAlways("ProcessLauncherWin: could not write the child's scrubbed dll path (error %lu)", ::GetLastError());
+        break;
+    }
+    if (!scrubbed)
+        WTFLogAlways("ProcessLauncherWin: WARNING could not scrub the child's inherited dll path '%ls' (buffer maximum %u bytes); the child runs with it (issue 50)", before, static_cast<unsigned>(maximum));
+}
+
 void ProcessLauncher::launchProcess()
 {
     // First, create the server and client identifiers.
@@ -423,11 +534,12 @@ void ProcessLauncher::launchProcess()
         }
         startupInfoEx.StartupInfo.wShowWindow = SW_HIDE;
         startupInfoEx.lpAttributeList = attributeList;
-        result = ::CreateProcess(0, commandLine.mutableSpan().data(), 0, 0, true, flags, 0, 0, &startupInfoEx.StartupInfo, &processInformation);
+        // issue 50: create suspended so the child's inherited dll path can be scrubbed before its entry point runs.
+        result = ::CreateProcess(0, commandLine.mutableSpan().data(), 0, 0, true, flags | CREATE_SUSPENDED, 0, 0, &startupInfoEx.StartupInfo, &processInformation);
         ::DeleteProcThreadAttributeList(attributeList);
         ::HeapFree(::GetProcessHeap(), 0, attributeList);
     } else
-        result = ::CreateProcess(0, commandLine.mutableSpan().data(), 0, 0, true, 0, 0, 0, &startupInfo, &processInformation);
+        result = ::CreateProcess(0, commandLine.mutableSpan().data(), 0, 0, true, CREATE_SUSPENDED, 0, 0, &startupInfo, &processInformation);
 
     if (childStandardError != INVALID_HANDLE_VALUE)
         ::CloseHandle(childStandardError);
@@ -467,6 +579,11 @@ void ProcessLauncher::launchProcess()
         return;
     }
 
+    // issue 50: the child is still suspended here, so its entry point has not run and no dll has loaded through
+    // the inherited path yet. repoint its dll path at the scrubbed list before anything else happens to it.
+    // pathStr is the child's full exe path at this point.
+    scrubLaunchedProcessDllPath(processInformation.hProcess, pathStr);
+
     if (contained) {
         // fail closed, a child that could not be contained must not run free
         if (!::AssignProcessToJobObject(auxiliaryProcessJobObject(isGPUProcess), processInformation.hProcess)) {
@@ -479,6 +596,12 @@ void ProcessLauncher::launchProcess()
         }
     }
 
+    // issue 50: the child was created suspended so its dll path could be scrubbed; let it run now. a failed
+    // resume is logged and the child is killed rather than left suspended forever holding the ipc pipe.
+    if (::ResumeThread(processInformation.hThread) == static_cast<DWORD>(-1)) {
+        WTFLogAlways("ProcessLauncherWin: could not resume the child after scrubbing its dll path (error %lu), killing it", ::GetLastError());
+        ::TerminateProcess(processInformation.hProcess, 1);
+    }
     // Don't leak the thread handle.
     ::CloseHandle(processInformation.hThread);
 

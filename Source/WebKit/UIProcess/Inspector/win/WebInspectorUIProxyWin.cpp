@@ -272,6 +272,15 @@ RefPtr<WebPageProxy> WebInspectorUIProxy::platformCreateFrontendPage()
     pageConfiguration->setProcessPool(&WebKit::defaultInspectorProcessPool(inspectionLevel()));
     pageConfiguration->setPreferences(preferences.ptr());
     pageConfiguration->setPageGroup(pageGroup.ptr());
+    // The inspector's own page is a page, so it gets a data store, and without this line it got
+    // WebsiteDataStore::defaultDataStore() - on Windows the shared %LOCALAPPDATA%\Apple Computer\WebKit folder that
+    // every WebKit binary on the machine points at. The leak was visible on disk: opening devtools created
+    // IndexedDB/v1/inspector-resource__0, a Storage/<hash>/.../origin folder naming "inspector-resource" and the
+    // service worker registration database there, while our pages kept their own data inside the profile. GTK has an
+    // explicit inspectorWebsiteDataStore() for the same reason; Cocoa is safe by sandboxing, Windows is not. The
+    // inspected page's store is used because it is the user's own profile: devtools state persists in the browser's
+    // data rather than in a directory another application also writes to.
+    pageConfiguration->setWebsiteDataStore(&protect(inspectedPage())->websiteDataStore());
 
     WKPageNavigationClientV0 navigationClient = {
         { 0, this },

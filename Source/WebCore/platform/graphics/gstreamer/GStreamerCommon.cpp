@@ -1239,6 +1239,13 @@ bool gstElementFactoryEquals(GstElement* element, ASCIILiteral name)
 GstElement* /* (transfer floating) */ createAutoAudioSink(const String& role)
 {
     auto* audioSink = makeGStreamerElement("autoaudiosink"_s);
+    // no autodetect plugin, or a gstreamer install without gst-plugins-good: there is no sink to decorate, and
+    // connecting a signal to a null object is a glib critical followed by a null return that the caller has to
+    // survive anyway. say so here instead.
+    if (!audioSink) {
+        GST_WARNING("autoaudiosink is not available, no audio sink can be created");
+        return nullptr;
+    }
     g_signal_connect_data(audioSink, "child-added", G_CALLBACK(+[](GstChildProxy*, GObject* object, gchar*, gpointer userData) {
         auto* role = reinterpret_cast<StringImpl*>(userData);
         auto* objectClass = G_OBJECT_GET_CLASS(object);

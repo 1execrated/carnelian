@@ -2358,9 +2358,24 @@ GstElement* MediaPlayerPrivateGStreamer::createAudioSink()
     }
 #endif
 
-    if (!audioSink)
+    // a machine with no audio device reaches the branch below, and a machine with one can be made to reach it:
+    // WEBKIT_GST_FAKE_AUDIO_SINK skips the platform sink so the silent path is testable without unplugging
+    // anything. it exists because the only machine that used to exercise that branch was the one that crashed.
+    if (getenv("WEBKIT_GST_FAKE_AUDIO_SINK"))
+        audioSink = nullptr;
+    else if (!audioSink)
         audioSink = createPlatformAudioSink(role);
-    RELEASE_ASSERT(audioSink);
+    if (!audioSink) {
+        // There is a machine this runs on with no audio output the process can reach: a web process in an
+        // appcontainer is denied the audio device (it has no audio capability), and a machine with no output
+        // device is the same case. Neither is a reason to take the page down - it is a reason to play silently -
+        // so the pipeline gets a fakesink, which consumes the audio branch at the pipeline clock and leaves the
+        // video path alone. This used to be a RELEASE_ASSERT, which turned "no audio device" into a crashed tab.
+        audioSink = makeGStreamerElement("fakesink"_s);
+        if (audioSink)
+            g_object_set(audioSink, "sync", TRUE, "silent", TRUE, nullptr);
+        RELEASE_LOG(Media, "MediaPlayerPrivateGStreamer: no audio sink is reachable, playing silently (fakesink=%p)", audioSink);
+    }
     if (!audioSink)
         return nullptr;
 

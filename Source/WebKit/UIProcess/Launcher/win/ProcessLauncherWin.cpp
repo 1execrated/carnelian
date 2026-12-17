@@ -118,7 +118,14 @@ static HANDLE auxiliaryProcessJobObject(bool isGPUProcess)
 
 static bool webProcessAppContainerEnabled()
 {
-    static bool enabled = getenv("WEBKIT_PROCESS_APPCONTAINER");
+    // default flip 2026.12.17 (issue 35): the sandbox is ON unless explicitly opted out. it used to be opt-in
+    // behind WEBKIT_PROCESS_APPCONTAINER=1, which meant every ordinary launch ran the renderer with the shell's
+    // full privileges - the single largest security gap in the build. the grants the container needs are ensured
+    // before the first child launches: the shell checks and self-grants its four trees at startup
+    // (core::ensureSandboxAccess in M:/browser/src/core/sandboxaccess.cpp), and deploy.sh --sandbox-acls remains
+    // the explicit installer step. WEBKIT_PROCESS_APPCONTAINER=1 still works (it is simply the default now);
+    // WEBKIT_NO_APPCONTAINER=1 returns to the old unsandboxed launch for comparison.
+    static bool enabled = !getenv("WEBKIT_NO_APPCONTAINER");
     return enabled;
 }
 

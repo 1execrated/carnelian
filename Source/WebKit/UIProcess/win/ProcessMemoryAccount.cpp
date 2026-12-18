@@ -47,6 +47,7 @@ inline FILE* diagnosticTraceFile(const char* topic)
 #include <psapi.h>
 #include <tlhelp32.h>
 #include <wchar.h>
+#include <wtf/Condition.h>
 #include <wtf/Lock.h>
 #include <wtf/MainThread.h>
 #include <wtf/Threading.h>
@@ -75,7 +76,12 @@ size_t queryPrivateWorkingSet(HANDLE process)
     const size_t pageSize = systemInfo.dwPageSize;
 
     size_t privateBytes = 0;
-    Vector<unsigned char> buffer(pageSize * 512);
+    // one scratch buffer for the life of the sampler thread, not a fresh 2 mb alloc per process per tick:
+    // the alloc and free pair was itself churn the allocator's scavenger thread had to chase (issue 28).
+    // only the sampler thread ever calls this.
+    static Vector<unsigned char> buffer;
+    if (buffer.size() < pageSize * 512)
+        buffer.resize(pageSize * 512);
 
     unsigned char* address = nullptr;
     MEMORY_BASIC_INFORMATION info { };
@@ -110,36 +116,28 @@ size_t queryPrivateWorkingSet(HANDLE process)
     return privateBytes;
 }
 
-static std::optional<ProcessMemory> memoryForProcess(ProcessID);
+static std::optional<ProcessMemory> memoryForProcess(ProcessID, bool walkPrivate);
 
 // the ceiling is a number for the whole browser a person is running, not for one process pool. two windows are two
 // pools, each with its own sampler, and each one saw only its own ~600 mb and reported under budget while the pair
 // summed 1042 mb and climbing. so the total that the flag and the policy read is counted across every webkit process
 // on the machine, and the pool's own list is kept for the part the pool can actually ask to release.
-static bool isBrowserImage(ProcessID processID)
+static bool isBrowserImage(const PROCESSENTRY32W& entry)
 {
-    HANDLE handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(processID));
-    if (!handle)
-        return false;
-    wchar_t path[MAX_PATH];
-    DWORD size = MAX_PATH;
-    bool matched = false;
-    if (QueryFullProcessImageNameW(handle, 0, path, &size) && size) {
-        const wchar_t* base = wcsrchr(path, L'\\');
-        base = base ? base + 1 : path;
-        matched = !_wcsnicmp(base, L"WebKit", 6) || !_wcsnicmp(base, L"MiniBrowser", 11);
-    }
-    CloseHandle(handle);
-    return matched;
+    // the snapshot already carries the image base name, so matching on it avoids an OpenProcess plus a
+    // QueryFullProcessImageNameW round trip for every process on the machine, which was most of what a
+    // cheap tick cost (issue 28). same match as the path version: base name begins WebKit or MiniBrowser.
+    return !_wcsnicmp(entry.szExeFile, L"WebKit", 6) || !_wcsnicmp(entry.szExeFile, L"MiniBrowser", 11);
 }
 
 struct SystemTotals {
     size_t privateWorkingSet { 0 };
+    size_t commit { 0 };
     unsigned processes { 0 };
     unsigned browsers { 0 };
 };
 
-static SystemTotals systemWideBrowserMemory()
+static SystemTotals systemWideBrowserMemory(bool walkPrivate)
 {
     SystemTotals totals;
     HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
@@ -151,11 +149,12 @@ static SystemTotals systemWideBrowserMemory()
         do {
             if (entry.th32ProcessID == 0)
                 continue;
-            if (!isBrowserImage(entry.th32ProcessID))
+            if (!isBrowserImage(entry))
                 continue;
             totals.browsers++;
-            if (auto memory = memoryForProcess(entry.th32ProcessID)) {
+            if (auto memory = memoryForProcess(entry.th32ProcessID, walkPrivate)) {
                 totals.privateWorkingSet += memory->privateWorkingSet;
+                totals.commit += memory->commit;
                 totals.processes++;
             }
         } while (Process32NextW(snapshot, &entry));
@@ -164,9 +163,12 @@ static SystemTotals systemWideBrowserMemory()
     return totals;
 }
 
-std::optional<ProcessMemory> memoryForProcess(ProcessID processID)
+std::optional<ProcessMemory> memoryForProcess(ProcessID processID, bool walkPrivate)
 {
-    HANDLE handle = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, static_cast<DWORD>(processID));
+    // the cheap half is two counters and no region walk; the region walk (private working set) is what cost
+    // 15-60 ms per process per tick on an idle browser (issue 28), so it happens only when the caller's cheap
+    // numbers say the ceiling could be in reach.
+    HANDLE handle = OpenProcess(PROCESS_QUERY_INFORMATION | (walkPrivate ? PROCESS_VM_READ : 0), FALSE, static_cast<DWORD>(processID));
     if (!handle)
         return std::nullopt;
     PROCESS_MEMORY_COUNTERS_EX counters { };
@@ -176,7 +178,8 @@ std::optional<ProcessMemory> memoryForProcess(ProcessID processID)
     if (ok) {
         memory.workingSet = counters.WorkingSetSize;
         memory.commit = counters.PrivateUsage;
-        memory.privateWorkingSet = queryPrivateWorkingSet(handle);
+        if (walkPrivate)
+            memory.privateWorkingSet = queryPrivateWorkingSet(handle);
     }
     CloseHandle(handle);
     if (!ok)
@@ -207,7 +210,11 @@ public:
 
     ~Sampler()
     {
-        m_stopping = true;
+        {
+            Locker locker { m_stopLock };
+            m_stopping = true;
+            m_stopCondition.notifyOne();
+        }
         if (m_thread)
             m_thread->waitForCompletion();
     }
@@ -219,9 +226,11 @@ public:
             callOnMainRunLoop([this] {
                 refreshProcessList();
             });
-            auto deadline = MonotonicTime::now() + m_interval;
-            while (!m_stopping && MonotonicTime::now() < deadline)
-                sleep(200_ms);
+            // one wait for the whole interval, not a 200 ms poll of the clock: the poll woke this thread
+            // five times a second just to find out it should keep sleeping (issue 28).
+            Locker locker { m_stopLock };
+            if (!m_stopping)
+                m_stopCondition.waitFor(m_stopLock, m_interval);
         }
     }
 
@@ -250,6 +259,45 @@ public:
                 }
             }
         }
+
+        // issue 28: on an idle browser this thread was the single biggest cpu consumer in the ui process,
+        // because every tick walked the region map of every browser process on the machine for the private
+        // working set (15-60 ms bursts every 15 s) and then polled the clock every 200 ms to sleep. the walk
+        // now runs only when the cheap counters say the ceiling could be in reach. that is sound, not an
+        // approximation: private working set never exceeds commit, so commit at or under 70 percent of the
+        // ceiling proves the summed private number is under it, and a cheap tick records "not over" without
+        // walking anything. the first tick always walks, so a log opens with real numbers; a disarmed
+        // ceiling (limit 0) keeps a slow once-a-minute walk so its diagnostic log stays meaningful.
+        const MonotonicTime now = MonotonicTime::now();
+        const bool ceilingArmed = m_ceilingBytes != 0;
+        const size_t deepTriggerBytes = m_ceilingBytes * 7 / 10;
+
+        Vector<ProcessID> processIDs;
+        {
+            Locker locker { m_processListLock };
+            processIDs = m_processIDs;
+        }
+
+        // cheap pass over the pool: commit and working set are single counters, no region walk.
+        size_t poolCommit = 0;
+        for (auto processID : processIDs) {
+            if (auto counters = memoryForProcess(processID, false))
+                poolCommit += counters->commit;
+        }
+        if (auto self = memoryForProcess(GetCurrentProcessId(), false))
+            poolCommit += self->commit;
+        const auto systemCheap = systemWideBrowserMemory(false);
+
+        const bool commitNearCeiling = ceilingArmed
+            && (systemCheap.commit > deepTriggerBytes || poolCommit > deepTriggerBytes);
+        const bool walkPrivate = m_firstSample || commitNearCeiling
+            || (!ceilingArmed && now - m_lastDeepSample > 60_s);
+        m_firstSample = false;
+        if (walkPrivate)
+            m_lastDeepSample = now;
+
+        // the measured pass: full depth when the cheap numbers say it is worth it, otherwise the cheap
+        // numbers are reused and the private columns of the log carry commit, which bounds them.
         size_t totalWorkingSet = 0;
         size_t totalPrivateWorkingSet = 0;
         size_t totalCommit = 0;
@@ -258,7 +306,7 @@ public:
         StringBuilder detail;
 
         auto addProcessMemory = [&](ProcessID processID) {
-            auto counters = memoryForProcess(processID);
+            auto counters = memoryForProcess(processID, walkPrivate);
             if (!counters) {
                 failureCount++;
                 return;
@@ -269,28 +317,24 @@ public:
             processCount++;
             if (!detail.isEmpty())
                 detail.append(' ');
-            detail.append(processID, '/', counters->privateWorkingSet / (1024 * 1024));
+            // on a cheap tick the per-process column is commit, the bound on the private number.
+            detail.append(processID, '/', (walkPrivate ? counters->privateWorkingSet : counters->commit) / (1024 * 1024));
         };
 
         addProcessMemory(GetCurrentProcessId());
-        Vector<ProcessID> processIDs;
-        {
-            Locker locker { m_processListLock };
-            processIDs = m_processIDs;
-        }
         for (auto processID : processIDs)
             addProcessMemory(processID);
 
-        // the 1 gb ceiling is summed private working set: total working set counts every process's shared
-        // pages again and reads a browser holding 640 mb of its own as over budget. and it is summed across every
-        // browser on the machine, because that is the number the objective names and the number a person lives with:
-        // two windows are two pools, each blind to the other, and the pair read 1042 mb while both reported under.
-        // the system total already contains this pool, including this process, so it is the session number and the
-        // pool's own total is kept beside it. adding the two counted every one of this pool's processes twice: the
-        // first version read 1590 mb where memtool read 925.
-        auto systemTotals = systemWideBrowserMemory();
-        size_t sessionPrivateWorkingSet = systemTotals.privateWorkingSet;
-        bool overCeiling = m_ceilingBytes && sessionPrivateWorkingSet > m_ceilingBytes;
+        // the 1 gb ceiling is summed private working set, counted across every browser process on the
+        // machine, because that is the number the objective names: two windows are two pools, each blind to
+        // the other, and the pair read 1042 mb while both reported under. the system total already contains
+        // this pool, so it is the session number and the pool's own total is kept beside it; adding the two
+        // counted every process twice (the first version read 1590 mb where memtool read 925).
+        const auto systemTotals = walkPrivate ? systemWideBrowserMemory(true) : systemCheap;
+        // on a cheap tick the private columns hold commit, an upper bound, and deep=0 says so.
+        const size_t sessionPrivateWorkingSet = walkPrivate ? systemTotals.privateWorkingSet : systemTotals.commit;
+        const size_t loggedPrivateWorkingSet = walkPrivate ? totalPrivateWorkingSet : totalCommit;
+        bool overCeiling = ceilingArmed && walkPrivate && sessionPrivateWorkingSet > m_ceilingBytes;
 
         // the policy, which is the half this file did not have. one sample over the ceiling is noise, two in
         // a row is a browser that will not come back under it by itself. frees are not free either, so a
@@ -301,7 +345,8 @@ public:
         // two samples in a row was the original rule and it never fires on a page whose total breathes around the
         // line: measured on the watch page, twelve samples over the ceiling and not one consecutive pair, because
         // a sample under 1024 separates every pair. two of the last three is the same noise rejection and it holds
-        // against an oscillation the consecutive rule cannot see.
+        // against an oscillation the consecutive rule cannot see. a cheap tick records a sound "not over", so it
+        // takes its place in the window like any other sample.
         m_recentOver[m_recentOverIndex % m_recentOver.size()] = overCeiling;
         ++m_recentOverIndex;
         unsigned recentOverCount = 0;
@@ -322,13 +367,13 @@ public:
         }
 
         if (file) {
-            fprintf(file, "t=%.0f total_ws=%zu privWS=%zu session_privWS=%zu others=%u others_procs=%u commit=%zu procs=%u failed=%u over=%d streak=%u handler=%d ceiling_mb=%zu released=%d detail=[%s]\n",
+            fprintf(file, "t=%.0f total_ws=%zu privWS=%zu session_privWS=%zu others=%u others_procs=%u commit=%zu procs=%u failed=%u over=%d streak=%u handler=%d ceiling_mb=%zu released=%d deep=%d detail=[%s]\n",
                 MonotonicTime::now().secondsSinceEpoch().milliseconds() / 1000.0,
-                totalWorkingSet / (1024 * 1024), totalPrivateWorkingSet / (1024 * 1024),
+                totalWorkingSet / (1024 * 1024), loggedPrivateWorkingSet / (1024 * 1024),
                 sessionPrivateWorkingSet / (1024 * 1024), systemTotals.browsers, systemTotals.processes,
                 totalCommit / (1024 * 1024), processCount, failureCount, overCeiling ? 1 : 0,
                 static_cast<unsigned>(recentOverCount), m_pressureHandler ? 1 : 0, m_ceilingBytes / (1024 * 1024),
-                released ? 1 : 0,
+                released ? 1 : 0, walkPrivate ? 1 : 0,
                 reinterpret_cast<const char*>(detail.toString().utf8().data()));
             fclose(file);
         }
@@ -347,6 +392,11 @@ private:
     size_t m_ceilingBytes { 0 };
     Seconds m_interval;
     std::atomic<bool> m_stopping { false };
+    // the interval wait and its stop signal: one wake per interval instead of a 200 ms clock poll (issue 28).
+    Lock m_stopLock;
+    Condition m_stopCondition;
+    bool m_firstSample { true };
+    MonotonicTime m_lastDeepSample { MonotonicTime::now() };
     RefPtr<Thread> m_thread;
 };
 

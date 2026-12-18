@@ -8,6 +8,28 @@
 
 #include "libANGLE/renderer/d3d/SurfaceD3D.h"
 
+// carnelian diagnostic: opt-in present-path timing, shared topic file with SwapChain11.cpp
+// (WEBKIT_TRACE_DIR/angle-present.txt). times a whole swap chain reset from the caller so every
+// exit path is covered, and tags lines with the thread id to separate same-thread serialization
+// from cross-thread device lock contention.
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+
+namespace
+{
+FILE *carnelianSurfaceTraceFile()
+{
+    static const char *directory = getenv("WEBKIT_TRACE_DIR");
+    if (!directory || !*directory)
+        return nullptr;
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/angle-present.txt", directory);
+    return fopen(path, "a");
+}
+} // namespace
+
+
 #include "libANGLE/Context.h"
 #include "libANGLE/Display.h"
 #include "libANGLE/Surface.h"
@@ -245,8 +267,23 @@ egl::Error SurfaceD3D::resetSwapChain(DisplayD3D *displayD3D,
     ASSERT(backbufferWidth >= 0 && backbufferHeight >= 0);
     ASSERT(mSwapChain);
 
+    const auto carnelianResetStart = std::chrono::steady_clock::now();
     EGLint status = mSwapChain->reset(displayD3D, std::max(1, backbufferWidth),
                                       std::max(1, backbufferHeight), mSwapInterval);
+    const double carnelianResetMs =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - carnelianResetStart)
+            .count();
+    if (carnelianResetMs > 5.0)
+    {
+        // carnelian diagnostic: same opt-in trace as SwapChain11 (WEBKIT_TRACE_DIR/angle-present.txt).
+        if (FILE *file = carnelianSurfaceTraceFile())
+        {
+            fprintf(file, "angle reset-slow: pid=%d tid=%u ms=%.1f size=%dx%d interval=%d\n",
+                    GetCurrentProcessId(), GetCurrentThreadId(), carnelianResetMs, backbufferWidth,
+                    backbufferHeight, mSwapInterval);
+            fclose(file);
+        }
+    }
 
     if (status == EGL_CONTEXT_LOST)
     {

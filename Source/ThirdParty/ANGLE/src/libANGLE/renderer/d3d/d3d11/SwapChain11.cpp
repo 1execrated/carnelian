@@ -11,6 +11,33 @@
 
 #include <EGL/eglext.h>
 
+// carnelian diagnostic: opt-in present-path timing (set WEBKIT_TRACE_DIR to a directory, writes
+// angle-present.txt there; without it nothing is opened). separates the offscreen copy, the DXGI
+// Present block and commitChange inside one eglSwapBuffers, and logs every swap chain resize/reset
+// with its size, so a present stall can be attributed to the driver queue, a swap chain realloc on
+// a size change, or work outside this call.
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+
+namespace
+{
+FILE *carnelianPresentTraceFile()
+{
+    static const char *directory = getenv("WEBKIT_TRACE_DIR");
+    if (!directory || !*directory)
+        return nullptr;
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/angle-present.txt", directory);
+    return fopen(path, "a");
+}
+
+double carnelianMsSince(std::chrono::steady_clock::time_point start)
+{
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+}
+} // namespace
+
 #include "libANGLE/features.h"
 #include "libANGLE/renderer/d3d/DisplayD3D.h"
 #include "libANGLE/renderer/d3d/d3d11/NativeWindow11.h"
@@ -487,6 +514,13 @@ EGLint SwapChain11::resize(DisplayD3D *displayD3D, EGLint backbufferWidth, EGLin
         return EGL_SUCCESS;
     }
 
+    if (FILE *file = carnelianPresentTraceFile())
+    {
+        fprintf(file, "angle resize: pid=%d tid=%u %dx%d -> %dx%d\n", GetCurrentProcessId(), GetCurrentThreadId(), mWidth, mHeight,
+                backbufferWidth, backbufferHeight);
+        fclose(file);
+    }
+
     // Can only call resize if we have already created our swap buffer and resources
     ASSERT(mSwapChain && mBackBufferTexture.valid() && mBackBufferRTView.valid() &&
            mBackBufferSRView.valid());
@@ -586,6 +620,13 @@ EGLint SwapChain11::reset(DisplayD3D *displayD3D,
                           EGLint swapInterval)
 {
     mSwapInterval = static_cast<unsigned int>(swapInterval);
+    if (FILE *file = carnelianPresentTraceFile())
+    {
+        fprintf(file, "angle reset: pid=%d tid=%u request=%dx%d interval=%d existing=%d current=%dx%d\n",
+                GetCurrentProcessId(), GetCurrentThreadId(), backbufferWidth, backbufferHeight, swapInterval,
+                mSwapChain != nullptr ? 1 : 0, mWidth, mHeight);
+        fclose(file);
+    }
     if (mSwapInterval > 4)
     {
         // IDXGISwapChain::Present documentation states that valid sync intervals are in the [0,4]
@@ -783,16 +824,34 @@ EGLint SwapChain11::swapRect(DisplayD3D *displayD3D,
                              EGLint width,
                              EGLint height)
 {
+    const auto traceStart = std::chrono::steady_clock::now();
+    double copyMs         = 0.0;
     if (mNeedsOffscreenTexture)
     {
-        EGLint result = copyOffscreenToBackbuffer(displayD3D, x, y, width, height);
+        const auto copyStart = std::chrono::steady_clock::now();
+        EGLint result        = copyOffscreenToBackbuffer(displayD3D, x, y, width, height);
+        copyMs               = carnelianMsSince(copyStart);
         if (result != EGL_SUCCESS)
         {
             return result;
         }
     }
 
-    EGLint result = present(displayD3D, x, y, width, height);
+    const auto presentStart = std::chrono::steady_clock::now();
+    EGLint result           = present(displayD3D, x, y, width, height);
+    const double presentMs  = carnelianMsSince(presentStart);
+    const double totalMs    = carnelianMsSince(traceStart);
+    if (totalMs > 20.0 || copyMs > 5.0 || presentMs > 5.0)
+    {
+        if (FILE *file = carnelianPresentTraceFile())
+        {
+            fprintf(file,
+                    "angle swap: pid=%d tid=%u total=%.1fms copy=%.1fms present=%.1fms rect=%d,%d %dx%d backbuffer=%dx%d offscreen=%d\n",
+                    GetCurrentProcessId(), GetCurrentThreadId(), totalMs, copyMs, presentMs, x, y, width, height, mWidth, mHeight,
+                    mNeedsOffscreenTexture ? 1 : 0);
+            fclose(file);
+        }
+    }
     return result;
 }
 
@@ -896,7 +955,21 @@ EGLint SwapChain11::present(DisplayD3D *displayD3D, EGLint x, EGLint y, EGLint w
     swapInterval = 0;
 #endif
 
-    HRESULT result = S_OK;
+    // carnelian: at interval 0 a blocking Present is pure backpressure on the repaint thread - the
+    // queue is full because DWM is behind under GPU load, and waiting here stalls the whole scene
+    // loop (measured 6-16 ms chronic, 25-88 ms at video up-switches, trace angle-present.txt). With
+    // a flip-model chain DO_NOT_WAIT is legal and turns a full queue into a skipped present instead
+    // of a blocked thread; the rendered frame stays in the back buffer and the next present carries
+    // newer content. WEBKIT_ANGLE_PRESENT_BLOCK=1 restores the blocking call for comparison.
+    UINT presentFlags = 0;
+    if (swapInterval == 0 && getenv("WEBKIT_ANGLE_PRESENT_BLOCK") == nullptr)
+    {
+        presentFlags = DXGI_PRESENT_DO_NOT_WAIT;
+    }
+
+    HRESULT result                   = S_OK;
+    const auto presentCallStart      = std::chrono::steady_clock::now();
+    const bool wasFirstSwap          = mFirstSwap;
 
     // Use IDXGISwapChain1::Present1 with a dirty rect if DXGI 1.2 is available.
     // Dirty rect present is not supported with a multisampled swapchain.
@@ -906,21 +979,22 @@ EGLint SwapChain11::present(DisplayD3D *displayD3D, EGLint x, EGLint y, EGLint w
         {
             // Can't swap with a dirty rect if this swap chain has never swapped before
             DXGI_PRESENT_PARAMETERS params = {0, nullptr, nullptr, nullptr};
-            result                         = mSwapChain1->Present1(swapInterval, 0, &params);
+            result                         = mSwapChain1->Present1(swapInterval, presentFlags, &params);
         }
         else
         {
             RECT rect = {static_cast<LONG>(x), static_cast<LONG>(mHeight - y - height),
                          static_cast<LONG>(x + width), static_cast<LONG>(mHeight - y)};
             DXGI_PRESENT_PARAMETERS params = {1, &rect, nullptr, nullptr};
-            result                         = mSwapChain1->Present1(swapInterval, 0, &params);
+            result                         = mSwapChain1->Present1(swapInterval, presentFlags, &params);
         }
     }
     else
     {
-        result = mSwapChain->Present(swapInterval, 0);
+        result = mSwapChain->Present(swapInterval, presentFlags);
     }
 
+    const double presentCallMs = carnelianMsSince(presentCallStart);
     mFirstSwap = false;
 
     // Some swapping mechanisms such as DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL unbind the current render
@@ -938,12 +1012,36 @@ EGLint SwapChain11::present(DisplayD3D *displayD3D, EGLint x, EGLint y, EGLint w
         ERR() << "Present failed: the D3D11 device was reset from a bad command.";
         return EGL_CONTEXT_LOST;
     }
+    else if (result == DXGI_ERROR_WAS_STILL_DRAWING)
+    {
+        // carnelian: the present queue was full and DO_NOT_WAIT skipped this present. Not an error;
+        // count it in the trace so a run says how many frames the queue refused.
+        if (FILE *file = carnelianPresentTraceFile())
+        {
+            fprintf(file, "angle present-skip: pid=%d tid=%u backbuffer=%dx%d interval=%u\n",
+                    GetCurrentProcessId(), GetCurrentThreadId(), mWidth, mHeight, swapInterval);
+            fclose(file);
+        }
+    }
     else if (FAILED(result))
     {
         ERR() << "Present failed with " << gl::FmtHR(result);
     }
 
+    const auto commitStart = std::chrono::steady_clock::now();
     mNativeWindow->commitChange();
+    const double commitMs = carnelianMsSince(commitStart);
+    if (presentCallMs > 5.0 || commitMs > 5.0)
+    {
+        if (FILE *file = carnelianPresentTraceFile())
+        {
+            fprintf(file,
+                    "angle present: pid=%d tid=%u present1=%.1fms commit=%.1fms interval=%u hr=0x%08x backbuffer=%dx%d first=%d\n",
+                    GetCurrentProcessId(), GetCurrentThreadId(), presentCallMs, commitMs, swapInterval,
+                    static_cast<unsigned>(result), mWidth, mHeight, wasFirstSwap ? 1 : 0);
+            fclose(file);
+        }
+    }
 
     return EGL_SUCCESS;
 }

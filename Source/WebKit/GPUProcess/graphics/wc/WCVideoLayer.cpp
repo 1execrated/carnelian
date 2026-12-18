@@ -188,6 +188,9 @@ struct WCVideoLayer::Impl {
     uint32_t externalSequence { 0 };
     bool externalPaintWaitLogged { false };
     unsigned externalPaintCount { 0 };
+    // paints since the twin was last recreated: the first touches of a fresh twin are where a size jump
+    // would pay for zero-init and page faults, so the breakdown log stays on for a few paints after each one.
+    unsigned paintsSinceTwinRecreate { 0 };
     unsigned externalMissCount { 0 };
     unsigned externalReopenCount { 0 };
     // an acquire with no release on this side leaves the key held by this device, which refuses the writer
@@ -504,6 +507,15 @@ void WCVideoLayer::releaseExternalTexture()
 bool WCVideoLayer::openExternalTexture()
 {
     auto& impl = *m_impl;
+    // a size jump pays for the open and the fresh twin before any copy is timed, so the whole open is timed
+    // and anything over 4 ms is printed: that is the part of a switch the paint breakdown cannot see.
+    auto openStart = MonotonicTime::now();
+    auto openTimer = makeScopeExit([&impl, openStart] {
+        auto elapsed = (MonotonicTime::now() - openStart).milliseconds();
+        if (elapsed > 4)
+            externalSourceLog("openExternalTexture took %.1f ms handle=%llu size=%ux%u\n", elapsed,
+                static_cast<unsigned long long>(impl.pendingHandle), impl.pendingSize.width(), impl.pendingSize.height());
+    });
     // a5 needs a way to see the dead-texture face on demand: a broken handle is rare in the field and
     // impossible to schedule, so the test hook fails the open the same way a dead handle does.
     static const bool forceDeadTexture = getenv("WEBKIT_WC_FORCE_DEAD_TEXTURE");
@@ -597,8 +609,11 @@ bool WCVideoLayer::openExternalTexture()
             impl.twin->Release();
         impl.twin = twin;
         impl.planesStale = true;
-        externalSourceLog("twin recreated %ux%u in %.1f ms\n", impl.width, impl.height,
-            (MonotonicTime::now() - twinStart).milliseconds());
+        impl.paintsSinceTwinRecreate = 0;
+        // the size printed here used to be impl.width/height, which still held the old size at this point;
+        // the new size is what the switch actually paid for.
+        externalSourceLog("twin recreated %ux%u (was %ux%u) in %.1f ms\n", sourceDesc.Width, sourceDesc.Height,
+            impl.width, impl.height, (MonotonicTime::now() - twinStart).milliseconds());
     }
 
     // the texture being read becomes the spare, so alternating handles costs two opens in total
@@ -957,6 +972,7 @@ void WCVideoLayer::paintToTextureMapper(WebCore::TextureMapper& textureMapper, c
             }
         }
         impl.externalPaintCount++;
+        ++impl.paintsSinceTwinRecreate;
         auto copyStart = MonotonicTime::now();
         HRESULT acquireResult = S_OK;
         bool handoff = true;
@@ -1118,12 +1134,13 @@ void WCVideoLayer::paintToTextureMapper(WebCore::TextureMapper& textureMapper, c
             uploadMs = (c - b).milliseconds();
             unlockMs = (d - c).milliseconds();
             bindMs = (e - d).milliseconds();
-            if (impl.externalPaintCount <= 6)
-                externalSourceLog("paint %u release=%.2f copy=%.2f unlock=%.2f bind=%.2f\n", impl.externalPaintCount,
-                    (b - a).milliseconds(), (c - b).milliseconds(), (d - c).milliseconds(), (e - d).milliseconds());
+            if (impl.externalPaintCount <= 6 || impl.paintsSinceTwinRecreate <= 8)
+                externalSourceLog("paint %u post=%u acquire=%.2f release=%.2f copy=%.2f unlock=%.2f bind=%.2f twin=%ux%u\n", impl.externalPaintCount,
+                    impl.paintsSinceTwinRecreate, (a - copyStart).milliseconds(), (b - a).milliseconds(), (c - b).milliseconds(),
+                    (d - c).milliseconds(), (e - d).milliseconds(), impl.width, impl.height);
             // the reader holds the mutex across this copy, so a slow copy here starves the writer exactly the
             // way a lost release would, and the sampled line only prints every thirtieth paint.
-            if (uploadMs > 20 || unlockMs > 20)
+            if (uploadMs > 20 || unlockMs > 20 || bindMs > 20 || releaseMs > 20)
                 externalSourceLog("slow hold upload=%.1f unlock=%.1f release=%.1f bind=%.1f ms seq=%u\n",
                     uploadMs, unlockMs, releaseMs, bindMs, impl.externalSequence);
             auto copyDone = MonotonicTime::now();

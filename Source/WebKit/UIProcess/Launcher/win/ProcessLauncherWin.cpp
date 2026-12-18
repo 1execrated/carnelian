@@ -106,14 +106,20 @@ static HANDLE createAuxiliaryJobObject(bool withUIRestrictions)
 }
 
 // the gpu process owns the compositor and its d3d11 swap chain, and the ui restrictions measured a
-// reproducible media pipeline freeze when applied to it (20 minute soak test, 2026.11.18). renderers
-// and the network process keep them, the gpu process keeps only the job containment and handle list.
-// WEBKIT_NO_PROCESS_JOB_UIRESTRICTIONS drops them everywhere for comparison.
+// reproducible media pipeline freeze when applied to it (20 minute soak test, 2026.11.18, on the pre-stage-2
+// media path). issue 35 tail, re-tested 2026.12.17 against the current path: the freeze did not reproduce -
+// an 8 minute 4k60 loop soak with the restrictions on played the whole way (title counter 96 -> 2045, memory
+// flat, M:/logs/gpusoak-samples.txt) and the sandbox gate's media phases are green with them on
+// (M:/logs/sandbox-gpuui.log). the gpu process therefore gets the restricted job like every other auxiliary
+// process. WEBKIT_NO_PROCESS_JOB_UIRESTRICTIONS still drops the restrictions everywhere for comparison, and
+// WEBKIT_GPU_JOB_NO_UIRESTRICTIONS keeps just the gpu process on the plain job.
 static HANDLE auxiliaryProcessJobObject(bool isGPUProcess)
 {
     static HANDLE restrictedJob = createAuxiliaryJobObject(!getenv("WEBKIT_NO_PROCESS_JOB_UIRESTRICTIONS"));
     static HANDLE unrestrictedJob = createAuxiliaryJobObject(false);
-    return isGPUProcess ? unrestrictedJob : restrictedJob;
+    if (isGPUProcess && getenv("WEBKIT_GPU_JOB_NO_UIRESTRICTIONS"))
+        return unrestrictedJob;
+    return restrictedJob;
 }
 
 static bool webProcessAppContainerEnabled()

@@ -482,6 +482,18 @@ void WCScene::repaintLastFrame()
     unsigned repaintCount = ++m_paintCompletionCount;
     if (!(repaintCount % 30))
         sceneRepaintLog("repaint %u paint=%.2f swap=%.2f ms\n", repaintCount, paintTime, swapTime);
+    // a stall is exactly the case the every-30 sampling misses, so any repaint whose paint or swap exceeds
+    // 20 ms - or whose frame-to-frame gap (the dispatch wait plus this repaint) exceeds 40 ms, above this
+    // box's normal ~31 ms present pacing - is logged unconditionally with its timestamp: this is the line
+    // that catches the up-switch present stalls (measured: swapBuffers itself blocks 47-55 ms there).
+    {
+        static MonotonicTime s_lastFrameStart;
+        const double gapMs = s_lastFrameStart ? (frameStart - s_lastFrameStart).milliseconds() : 0.0;
+        s_lastFrameStart = frameStart;
+        if (paintTime > 20 || swapTime > 20 || gapMs > 40)
+            sceneRepaintLog("SLOW repaint %u paint=%.2f swap=%.2f gap=%.2f ms calls=%u\n",
+                repaintCount, paintTime, swapTime, gapMs, s_repaintCalls);
+    }
     if (m_presentTickEvent)
         SetEvent(static_cast<HANDLE>(m_presentTickEvent));
     if (m_frameHistogramTest || presentLogEnabled) {

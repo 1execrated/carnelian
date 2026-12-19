@@ -39,6 +39,13 @@
 #if PAS_OS(WINDOWS)
 #include <windows.h>
 
+/* Defined in pas_page_malloc.c (non-static since the compact-heap tracer extension):
+   the large VirtualAlloc tracer, opt-in via WEBKIT_TRACE_DIR, threshold 256 kb since
+   the tracing commit. The compact heap path calls VirtualAlloc directly, so without
+   these calls the reservation and its handout commits are invisible to
+   largevirtualalloc.txt. */
+void pas_trace_large_virtual_alloc(DWORD allocation_type, SIZE_T size, LPVOID requested, void* result);
+
 /*
  * Windows commits the whole mapping when the compact heap reservation is created:
  * pas_page_malloc_try_map_pages does MEM_COMMIT | MEM_RESERVE in one call, so the 128 mb reservation costs 128 mb of
@@ -56,6 +63,7 @@ static pas_aligned_allocation_result try_reserve_compact_heap_range(size_t size)
 
     pas_zero_memory(&result, sizeof(result));
     reserved = VirtualAlloc(NULL, size, MEM_RESERVE, PAGE_READWRITE);
+    pas_trace_large_virtual_alloc(MEM_RESERVE, size, NULL, reserved);
     if (!reserved)
         return result;
     result.result = reserved;
@@ -68,7 +76,9 @@ static bool try_commit_compact_heap_range(uintptr_t start, uintptr_t end)
 {
     if (end <= start)
         return true;
-    return !!VirtualAlloc((void*)start, end - start, MEM_COMMIT, PAGE_READWRITE);
+    void* commitResult = VirtualAlloc((void*)start, end - start, MEM_COMMIT, PAGE_READWRITE);
+    pas_trace_large_virtual_alloc(MEM_COMMIT, end - start, (void*)start, commitResult);
+    return !!commitResult;
 }
 #endif
 

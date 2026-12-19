@@ -152,7 +152,7 @@ static void virtual_query_checked(void* ptr, MEMORY_BASIC_INFORMATION* memInfo)
 #include <wchar.h>
 
 #define PAS_TRACE_LARGE_VIRTUAL_ALLOC_BYTES (256u * 1024u)
-static void pas_trace_large_virtual_alloc(DWORD allocation_type, SIZE_T size, LPVOID requested, void* result)
+void pas_trace_large_virtual_alloc(DWORD allocation_type, SIZE_T size, LPVOID requested, void* result)
 {
     const char* directory;
     char path[1024];

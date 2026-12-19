@@ -114,7 +114,8 @@ LRESULT WebView::wndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
 
     switch (message) {
     case WM_CLOSE:
-        m_page->tryClose();
+        if (m_page)
+            m_page->tryClose();
         break;
     case WM_DESTROY:
         m_isBeingDestroyed = true;
@@ -266,6 +267,12 @@ WebView::~WebView()
     // Tooltip window needs to be explicitly destroyed since it isn't a WS_CHILD.
     if (::IsWindow(m_toolTipWindow))
         ::DestroyWindow(m_toolTipWindow);
+    // The view's own window used to outlive the WebView: WKViewRelease deletes this object and nothing on this
+    // port ever called close(), so the HWND stayed a child of the shell with GWLP_USERDATA pointing at freed
+    // memory. The next WM_PAINT (or WM_SIZE, or a click) ran WebViewWndProc on that freed object and the ui
+    // process died with an access violation in onPaintEvent - reliably, when several tabs were closed at once.
+    // A view is done when its last reference is gone, so its window goes with it.
+    close();
 }
 
 void WebView::initialize()
@@ -544,6 +551,13 @@ LRESULT WebView::onPaintEvent(HWND hWnd, UINT message, WPARAM, LPARAM, bool& han
 
     PAINTSTRUCT paintStruct;
     HDC hdc = ::BeginPaint(m_window, &paintStruct);
+    if (!m_page) {
+        // a window on its way out can still be asked to paint: there is no page to paint, and painting anyway
+        // dereferenced a null page proxy
+        ::EndPaint(m_window, &paintStruct);
+        handled = true;
+        return 0;
+    }
     FloatRect dirtyRect(paintStruct.rcPaint);
     dirtyRect.scale(1 / m_page->intrinsicDeviceScaleFactor());
     paint(hdc, enclosingIntRect(dirtyRect));

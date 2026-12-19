@@ -195,6 +195,49 @@ void pas_trace_large_virtual_alloc(DWORD allocation_type, SIZE_T size, LPVOID re
     fclose(file);
 }
 
+
+void pas_trace_large_virtual_free(const char* op, SIZE_T size, LPVOID ptr)
+{
+    const char* directory;
+    char path[1024];
+    FILE* file;
+    void* frames[48];
+    USHORT count;
+    USHORT i;
+
+    if (size < PAS_TRACE_LARGE_VIRTUAL_ALLOC_BYTES)
+        return;
+    directory = getenv("WEBKIT_TRACE_DIR");
+    if (!directory || !*directory)
+        return;
+    snprintf(path, sizeof(path), "%s/%s.txt", directory, "largevirtualfree");
+    file = fopen(path, "a");
+    if (!file)
+        return;
+    count = RtlCaptureStackBackTrace(2, 48, frames, NULL);
+    fprintf(file, "%s bytes=%zu at=%p pid=%lu frames=%u\n",
+        op, (size_t)size, ptr, (unsigned long)GetCurrentProcessId(), (unsigned)count);
+    for (i = 0; i < count; ++i) {
+        MEMORY_BASIC_INFORMATION memInfo;
+        char module[64];
+        unsigned long long offset;
+        strcpy(module, "anon");
+        offset = 0;
+        if (VirtualQuery(frames[i], &memInfo, sizeof(memInfo)) == sizeof(memInfo) && memInfo.AllocationBase) {
+            wchar_t wide[MAX_PATH];
+            offset = (unsigned long long)((char*)frames[i] - (char*)memInfo.AllocationBase);
+            if (GetModuleFileNameW((HMODULE)memInfo.AllocationBase, wide, MAX_PATH)) {
+                /* the basename only: 0x5c is the reverse solidus, written as a number so this file needs no
+                   escaped character literal */
+                const wchar_t* base = wcsrchr(wide, 0x5c);
+                WideCharToMultiByte(CP_UTF8, 0, base ? base + 1 : wide, -1, module, sizeof(module), NULL, NULL);
+            }
+        }
+        fprintf(file, "  #%u %p %s+0x%llx\n", (unsigned)i, frames[i], module, offset);
+    }
+    fclose(file);
+}
+
 static void* virtual_alloc_with_retry(LPVOID ptr, SIZE_T size, DWORD allocation_type, DWORD protection)
 {
     void* result = VirtualAlloc(ptr, size, allocation_type, protection);
@@ -658,6 +701,7 @@ static void decommit_impl(void* ptr, size_t size,
             MEMORY_BASIC_INFORMATION memInfo;
             virtual_query_checked(currentPtr, &memInfo);
             PAS_ASSERT(VirtualFree(currentPtr, PAS_MIN(memInfo.RegionSize, size - totalSeen), MEM_DECOMMIT));
+            pas_trace_large_virtual_free("decommit", PAS_MIN(memInfo.RegionSize, size - totalSeen), currentPtr);
             currentPtr = (void*)((uintptr_t)currentPtr + memInfo.RegionSize);
             totalSeen += memInfo.RegionSize;
         }
@@ -673,7 +717,9 @@ static void decommit_impl(void* ptr, size_t size,
          * same effect but with lazy reclaim.
          */
         PAS_ASSERT(!do_mprotect);
-        if (DiscardVirtualMemory(ptr, size)) {
+        DWORD discardResult = DiscardVirtualMemory(ptr, size);
+        pas_trace_large_virtual_free("discard", size, ptr);
+        if (discardResult) {
             size_t totalSeen = 0;
             void* currentPtr = ptr;
             while (totalSeen < size) {
@@ -733,6 +779,7 @@ void pas_page_malloc_deallocate(void* ptr, size_t size)
 #if PAS_OS(WINDOWS)
     /* For MEM_RELEASE, the size argument to VirtualFree must be 0 — it releases the
        entire range allocated by the original VirtualAlloc(MEM_RESERVE) call. */
+    pas_trace_large_virtual_free("release", size, ptr);
     PAS_ASSERT(VirtualFree(ptr, 0, MEM_RELEASE));
 #else
     munmap(ptr, size);

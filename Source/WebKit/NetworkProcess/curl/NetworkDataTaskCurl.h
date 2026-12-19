@@ -98,7 +98,22 @@ private:
 
     void setPendingDownloadLocation(const String&, SandboxExtension::Handle&&, bool /*allowOverwrite*/) override;
     String suggestedFilename() const override;
-    void deleteDownloadFile();
+    // Closes the file the download was writing. It does NOT delete it: this port has no resumable cancel data, so
+    // the bytes on disk are the only thing a cancelled (paused) or failed download can continue from. The shell
+    // deletes the file when the user cancels; the engine deleting it made pause impossible.
+    void closeDownloadFile();
+
+    // Progress is reported once per megabyte instead of once per network chunk. The curl client hands over 16 kb at a
+    // time, and every chunk was a synchronous IPC message to the ui process (64 000 of them per gigabyte, which is
+    // where a 17 mb/s download went). The bytes are all written; only the reporting is batched.
+    static constexpr uint64_t downloadProgressBatch = 1024 * 1024;
+    uint64_t m_pendingDownloadBytes = 0;
+
+    // Bound on the bytes the curl worker thread may post to the main thread before they are written to disk (passed
+    // to CurlRequest::setUnacknowledgedDataLimit when the response becomes a download). Without it the main-thread
+    // queue pinned ~2 gb of SharedBuffers in the network process during a 2 gb loopback download, because the write
+    // callback returns immediately and never feels the disk's backpressure (issue row 33).
+    static constexpr uint64_t downloadQueueLimit = 16 * 1024 * 1024;
 
     Markable<WebCore::FrameIdentifier> m_frameID;
     Markable<WebPageProxyIdentifier> m_webPageProxyID;

@@ -64,6 +64,13 @@ WKURLRequestRef WKURLRequestCopySettingHTTPBody(WKURLRequestRef requestRef, WKDa
     return WebKit::toAPILeakingRef(API::URLRequest::create(requestCopy));
 }
 
+WKURLRequestRef WKURLRequestCopySettingHTTPHeader(WKURLRequestRef requestRef, WKStringRef name, WKStringRef value)
+{
+    WebCore::ResourceRequest requestCopy(WebKit::toImpl(requestRef)->resourceRequest());
+    requestCopy.setHTTPHeaderField(WebKit::toImpl(name)->string(), WebKit::toImpl(value)->string());
+    return WebKit::toAPILeakingRef(API::URLRequest::create(requestCopy));
+}
+
 void WKURLRequestSetDefaultTimeoutInterval(double timeoutInterval)
 {
     API::URLRequest::setDefaultTimeoutInterval(timeoutInterval);

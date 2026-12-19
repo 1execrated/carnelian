@@ -990,6 +990,16 @@ void WKPageCountStringMatches(WKPageRef pageRef, WKStringRef string, WKFindOptio
     protect(toImpl(pageRef))->countStringMatches(protect(toImpl(string))->string(), toFindOptions(options), maxMatchCount);
 }
 
+void WKPageDownloadRequest(WKPageRef pageRef, WKURLRequestRef requestRef, const void* context, WKPageDownloadRequestCallback callback)
+{
+    CRASH_IF_SUSPENDED;
+    WebCore::ResourceRequest request(WebKit::toImpl(requestRef)->resourceRequest());
+    WebKit::toImpl(pageRef)->downloadRequest(std::move(request), [context, callback](WebKit::DownloadProxy* download) {
+        if (callback && download)
+            callback(WebKit::toAPI(download), context);
+    });
+}
+
 void WKPageSetPageContextMenuClient(WKPageRef pageRef, const WKPageContextMenuClientBase* wkClient)
 {
     CRASH_IF_SUSPENDED;

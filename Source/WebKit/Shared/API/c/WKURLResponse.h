@@ -46,6 +46,10 @@ WK_EXPORT bool WKURLResponseIsAttachment(WKURLResponseRef);
 
 WK_EXPORT uint32_t WKURLResponseGetExpectedContentLength(WKURLResponseRef);
 
+/* A resumed download has to know whether the response is the range it asked for; the status code alone is not
+   enough, so the shell reads content-range and etag back through this. */
+WK_EXPORT WKStringRef WKURLResponseCopyHTTPHeaderField(WKURLResponseRef, WKStringRef name);
+
 #ifdef __cplusplus
 }
 #endif

@@ -44,6 +44,10 @@ WK_EXPORT WKStringRef WKURLRequestCopyHTTPMethod(WKURLRequestRef);
 
 WK_EXPORT WKURLRequestRef WKURLRequestCopySettingHTTPBody(WKURLRequestRef, WKDataRef);
 
+/* Returns a copy of the request with the header set. The C api for requests is copy-on-write, so this cannot
+   mutate the request it is given; a resumed download builds its Range and If-Range headers this way. */
+WK_EXPORT WKURLRequestRef WKURLRequestCopySettingHTTPHeader(WKURLRequestRef, WKStringRef name, WKStringRef value);
+
 WK_EXPORT void WKURLRequestSetDefaultTimeoutInterval(double);
 
 #ifdef __cplusplus

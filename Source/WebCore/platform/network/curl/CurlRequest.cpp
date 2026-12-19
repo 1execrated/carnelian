@@ -386,6 +386,28 @@ size_t CurlRequest::didReceiveData(std::span<const uint8_t> receivedData)
 #else
                 return 0;
 #endif
+        } else if (uint64_t limit = m_unacknowledgedDataLimit.load(std::memory_order_relaxed)) {
+            // Download path with a bound on the main-thread queue. This callback runs on the curl worker thread while
+            // the consumer (the download WriteFile in NetworkDataTaskCurl::curlDidReceiveData) runs on the main
+            // thread, and returning immediately is what let the queue between them grow without bound: a 2 gb
+            // loopback download pinned ~2 gb of SharedBuffers in the network process (issue row 33). Pause libcurl
+            // when the posted-but-not-yet-written bytes exceed the limit; libcurl re-delivers this exact buffer to
+            // the callback after CURLPAUSE_CONT, so nothing is lost or duplicated.
+            if (m_unacknowledgedDataBytes.load(std::memory_order_relaxed) + receivedData.size() > limit) {
+                m_pausedForBackpressure.store(true, std::memory_order_relaxed);
+                // Re-check after setting the flag: if the main thread drained the queue while this thread was
+                // descheduled there may be no pending acknowledgement left to post the resume, which would stall the
+                // transfer paused forever. Only pause while backlog above the low watermark still remains.
+                if (m_unacknowledgedDataBytes.load(std::memory_order_relaxed) > limit / 2)
+                    return CURL_WRITEFUNC_PAUSE;
+                m_pausedForBackpressure.store(false, std::memory_order_relaxed);
+            }
+            m_unacknowledgedDataBytes.fetch_add(receivedData.size(), std::memory_order_relaxed);
+            runOnMainThread([this, protectedThis = Ref { *this }, buffer = SharedBuffer::create(receivedData), size = receivedData.size()]() mutable {
+                if (m_client)
+                    m_client->curlDidReceiveData(*this, WTF::move(buffer));
+                acknowledgeUnacknowledgedData(size);
+            });
         } else {
             callClient([buffer = SharedBuffer::create(receivedData)](CurlRequest& request, CurlRequestClient& client) mutable {
                 client.curlDidReceiveData(request, WTF::move(buffer));
@@ -630,6 +652,31 @@ void CurlRequest::completeDidReceiveResponse()
 
     if (auto responseCompletionHandler = WTF::move(m_responseCompletionHandler))
         responseCompletionHandler();
+}
+
+void CurlRequest::setUnacknowledgedDataLimit(uint64_t limit)
+{
+    ASSERT(isMainThread());
+    // Called before completeDidReceiveResponse() resumes the worker thread, so every data callback sees the limit.
+    m_unacknowledgedDataLimit.store(limit, std::memory_order_relaxed);
+}
+
+void CurlRequest::acknowledgeUnacknowledgedData(uint64_t size)
+{
+    ASSERT(isMainThread());
+    uint64_t now = m_unacknowledgedDataBytes.fetch_sub(size, std::memory_order_relaxed) - size;
+    // Resume the worker thread once the backlog has drained to half the limit. The flag is only set by the worker
+    // thread immediately before it returns CURL_WRITEFUNC_PAUSE, and the resume task runs on the worker thread after
+    // that pause has taken effect, so a resume can never land before its pause; an extra CURLPAUSE_CONT on a running
+    // handle is a harmless no-op.
+    if (m_pausedForBackpressure.load(std::memory_order_relaxed) && now <= m_unacknowledgedDataLimit.load(std::memory_order_relaxed) / 2) {
+        m_pausedForBackpressure.store(false, std::memory_order_relaxed);
+        runOnWorkerThreadIfRequired([this, protectedThis = Ref { *this }]() {
+            if (isCompletedOrCancelled() || !m_curlHandle)
+                return;
+            m_curlHandle->pause(CURLPAUSE_CONT);
+        });
+    }
 }
 
 NetworkLoadMetrics CurlRequest::networkLoadMetrics()

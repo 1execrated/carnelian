@@ -64,3 +64,11 @@ uint32_t WKURLResponseGetExpectedContentLength(WKURLResponseRef responseRef)
 {
     return WebKit::toImpl(responseRef)->resourceResponse().expectedContentLength();
 }
+
+WKStringRef WKURLResponseCopyHTTPHeaderField(WKURLResponseRef responseRef, WKStringRef nameRef)
+{
+    // httpHeaderField() itself is not exported from WebCore, but the whole map is, and HTTPHeaderMap::get is. The
+    // header is looked up in a map that is already in this process, so there is no extra copy of the response.
+    const auto& headers = WebKit::toImpl(responseRef)->resourceResponse().httpHeaderFields();
+    return WebKit::toCopiedAPI(headers.get(WebKit::toImpl(nameRef)->string()));
+}

@@ -113,8 +113,10 @@ void NetworkDataTaskCurl::cancel()
     if (m_curlRequest)
         m_curlRequest->cancel();
 
-    if (isDownload())
-        deleteDownloadFile();
+    if (isDownload()) {
+        closeDownloadFile();
+        m_pendingDownloadBytes = 0;
+    }
 }
 
 void NetworkDataTaskCurl::invalidateAndCancel()
@@ -206,7 +208,11 @@ void NetworkDataTaskCurl::curlDidReceiveData(CurlRequest&, Ref<SharedBuffer>&& b
 
             bytesWritten += segment.segment->size();
         }
-        download->didReceiveData(bytesWritten, 0, 0);
+        m_pendingDownloadBytes += bytesWritten;
+        if (m_pendingDownloadBytes >= downloadProgressBatch) {
+            download->didReceiveData(m_pendingDownloadBytes, 0, 0);
+            m_pendingDownloadBytes = 0;
+        }
         return;
     }
 
@@ -221,6 +227,11 @@ void NetworkDataTaskCurl::curlDidComplete(CurlRequest&, NetworkLoadMetrics&& net
     if (isDownload()) {
         auto* download = m_session->networkProcess().downloadManager().download(*m_pendingDownloadID);
         RELEASE_ASSERT(download);
+        // the tail that did not fill a batch still has to be reported before the finish, or the ui's own total is short
+        if (m_pendingDownloadBytes) {
+            download->didReceiveData(m_pendingDownloadBytes, 0, 0);
+            m_pendingDownloadBytes = 0;
+        }
         m_downloadDestinationFile = { };
         download->didFinish();
         return;
@@ -242,7 +253,7 @@ void NetworkDataTaskCurl::curlDidFailWithError(CurlRequest& request, ResourceErr
     }
 
     if (isDownload()) {
-        deleteDownloadFile();
+        closeDownloadFile();
         if (m_client)
             m_client->didCompleteWithError(resourceError);
         else {
@@ -319,8 +330,15 @@ void NetworkDataTaskCurl::invokeDidReceiveResponse()
             Ref download = Download::create(downloadManager, *m_pendingDownloadID, *this, *m_session, suggestedFilename());
             downloadManager.dataTaskBecameDownloadTask(*m_pendingDownloadID, download.copyRef());
             download->didCreateDestination(m_pendingDownloadLocation);
-            if (m_curlRequest)
+            if (m_curlRequest) {
+                // Bound the main-thread queue before the worker resumes: the write callback runs on the curl worker
+                // thread while this WriteFile path runs on the main thread, and without a bound the queue between
+                // them grew without bound (issue row 33). file:// transfers cannot be paused (see CurlRequest::resume),
+                // so they keep the historical behaviour.
+                if (m_response.url().protocolIsInHTTPFamily())
+                    m_curlRequest->setUnacknowledgedDataLimit(downloadQueueLimit);
                 m_curlRequest->completeDidReceiveResponse();
+            }
             break;
         }
         default:
@@ -623,12 +641,12 @@ String NetworkDataTaskCurl::suggestedFilename() const
     return PAL::decodeURLEscapeSequences(m_response.url().lastPathComponent());
 }
 
-void NetworkDataTaskCurl::deleteDownloadFile()
+void NetworkDataTaskCurl::closeDownloadFile()
 {
-    if (m_downloadDestinationFile) {
-        m_downloadDestinationFile = { };
-        FileSystem::deleteFile(m_pendingDownloadLocation);
-    }
+    // Release the handle and leave the bytes where they are. A paused download, a cancelled one the ui has not
+    // cleaned up yet, and a transfer that died at 60% all resume from this file; deleting it here threw away the
+    // only resume information the port has.
+    m_downloadDestinationFile = { };
 }
 
 } // namespace WebKit

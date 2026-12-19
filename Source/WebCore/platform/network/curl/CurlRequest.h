@@ -35,6 +35,7 @@
 #include <wtf/MonotonicTime.h>
 #include <wtf/Noncopyable.h>
 #include <wtf/TZoneMalloc.h>
+#include <atomic>
 
 namespace WebCore {
 
@@ -81,6 +82,15 @@ public:
     // Processing for DidReceiveResponse
     WEBCORE_EXPORT void completeDidReceiveResponse();
 
+    // Backpressure for the download path: bound the bytes posted to the main thread but not yet written to disk.
+    // The write callback runs on the curl worker thread while the consumer (the download WriteFile) runs on the main
+    // thread, and the callback returning immediately let that queue grow without bound - a 2 gb loopback download
+    // pinned ~2 gb of SharedBuffers in the network process (issue row 33). When the limit is exceeded the callback
+    // returns CURL_WRITEFUNC_PAUSE and the main thread resumes the handle once the backlog drains below half the
+    // limit. 0 (the default) keeps the historical behaviour for every other client. Set before
+    // completeDidReceiveResponse() so the worker thread sees it before any data callback.
+    WEBCORE_EXPORT void setUnacknowledgedDataLimit(uint64_t);
+
 private:
     WEBCORE_EXPORT CurlRequest(const ResourceRequest&, CurlRequestClient*, CaptureNetworkLoadMetrics);
 
@@ -100,6 +110,7 @@ private:
     void callClient(Function<void(CurlRequest&, CurlRequestClient&)>&&);
     void runOnMainThread(Function<void()>&&);
     void runOnWorkerThreadIfRequired(Function<void()>&&);
+    void acknowledgeUnacknowledgedData(uint64_t);
 
     // Transfer processing of Request body, Response header/body
     // Called by worker thread in case of async, main thread in case of sync.
@@ -166,6 +177,14 @@ private:
     HTTPHeaderMap m_requestHeaders;
     MonotonicTime m_performStartTime;
     size_t m_totalReceivedSize { 0 };
+
+    // Backpressure state for the download path. The limit is stored from the main thread before the worker resumes
+    // and read on the worker thread in didReceiveData; the byte counter is added on the worker thread when a buffer
+    // is posted and subtracted on the main thread after its WriteFile completed; the pause flag is set by the worker
+    // right before returning CURL_WRITEFUNC_PAUSE and cleared by whichever side acts first.
+    std::atomic<uint64_t> m_unacknowledgedDataLimit { 0 };
+    std::atomic<uint64_t> m_unacknowledgedDataBytes { 0 };
+    std::atomic<bool> m_pausedForBackpressure { false };
 };
 
 } // namespace WebCore

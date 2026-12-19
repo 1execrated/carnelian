@@ -220,6 +220,13 @@ WK_EXPORT void WKPageGetImageForFindMatch(WKPageRef page, int32_t matchIndex);
 WK_EXPORT void WKPageSelectFindMatch(WKPageRef page, int32_t matchIndex);
 WK_EXPORT void WKPageIndicateFindMatch(WKPageRef page, uint32_t matchIndex);
 
+/* Starts a download for an arbitrary request without a page navigation. A shell needs this to resume: the
+   continuation is a new request with Range and If-Range headers, and there is no navigation that produces it.
+   The callback hands over the WKDownloadRef as soon as the download starts, so a WKDownloadClient can still be
+   attached before the destination is decided. */
+typedef void (*WKPageDownloadRequestCallback)(WKDownloadRef download, const void* context);
+WK_EXPORT void WKPageDownloadRequest(WKPageRef page, WKURLRequestRef request, const void* context, WKPageDownloadRequestCallback callback);
+
 WK_EXPORT void WKPageSetPageContextMenuClient(WKPageRef page, const WKPageContextMenuClientBase* client);
 WK_EXPORT void WKPageSetPageDiagnosticLoggingClient(WKPageRef page, const WKPageDiagnosticLoggingClientBase* client);
 WK_EXPORT void WKPageSetPageFindClient(WKPageRef page, const WKPageFindClientBase* client);

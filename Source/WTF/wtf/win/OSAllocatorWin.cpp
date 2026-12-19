@@ -74,7 +74,7 @@ namespace WTF {
 // reserved range: since upstream 912cfd18d9b, tryProtect() commits each region it walks (bug 315080, VirtualProtect
 // fails on a reserved-only region), so a protect over a big reservation commits the whole thing as a side effect.
 // that is why tryProtect logs how many bytes it committed that were not committed when it was called.
-static constexpr size_t largeCommitThreshold = 8 * 1024 * 1024;
+static constexpr size_t largeCommitThreshold = 256 * 1024;
 
 static void traceLargeCommit(const char* kind, size_t bytes, void* requested, void* result, size_t committedByCall)
 {
@@ -84,8 +84,8 @@ static void traceLargeCommit(const char* kind, size_t bytes, void* requested, vo
     if (!file)
         return;
 
-    void* frames[24];
-    USHORT count = RtlCaptureStackBackTrace(1, 24, frames, nullptr);
+    void* frames[48];
+    USHORT count = RtlCaptureStackBackTrace(1, 48, frames, nullptr);
     fprintf(file, "%s bytes=%zu at=%p -> %p pid=%lu committed_by_call=%zu frames=%u\n",
         kind, bytes, requested, result, static_cast<unsigned long>(GetCurrentProcessId()), committedByCall,
         static_cast<unsigned>(count));

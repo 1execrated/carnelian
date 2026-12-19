@@ -151,13 +151,13 @@ static void virtual_query_checked(void* ptr, MEMORY_BASIC_INFORMATION* memInfo)
 #include <stdlib.h>
 #include <wchar.h>
 
-#define PAS_TRACE_LARGE_VIRTUAL_ALLOC_BYTES (8u * 1024u * 1024u)
+#define PAS_TRACE_LARGE_VIRTUAL_ALLOC_BYTES (256u * 1024u)
 static void pas_trace_large_virtual_alloc(DWORD allocation_type, SIZE_T size, LPVOID requested, void* result)
 {
     const char* directory;
     char path[1024];
     FILE* file;
-    void* frames[20];
+    void* frames[48];
     USHORT count;
     USHORT i;
 
@@ -170,7 +170,7 @@ static void pas_trace_large_virtual_alloc(DWORD allocation_type, SIZE_T size, LP
     file = fopen(path, "a");
     if (!file)
         return;
-    count = RtlCaptureStackBackTrace(2, 20, frames, NULL);
+    count = RtlCaptureStackBackTrace(2, 48, frames, NULL);
     fprintf(file, "%s bytes=%zu at=%p -> %p pid=%lu frames=%u\n",
         (allocation_type & MEM_COMMIT) ? "commit" : "reserve", (size_t)size, requested, result,
         (unsigned long)GetCurrentProcessId(), (unsigned)count);

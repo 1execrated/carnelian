@@ -22438,6 +22438,14 @@ static RefPtr<WebBackForwardListItem> backForwardItemForIdentifierFromWebContent
 
 void WebPageProxy::didCacheBackForwardItem(BackForwardItemIdentifier itemID, CompletionHandler<void(bool)>&& completionHandler)
 {
+    // row 58 floor investigation, 2026.12.20: opt-in trace with a TU-local helper name so it
+    // cannot collide with the guarded diagnosticTraceFile some headers define.
+    struct BFCacheDiagTrace { static FILE* file(const char* topic) { static const char* directory = getenv("WEBKIT_TRACE_DIR"); if (!directory || !*directory) return nullptr; char path[1024]; snprintf(path, sizeof(path), "%s/%s.txt", directory, topic); return fopen(path, "a"); } };
+    if (FILE* file = BFCacheDiagTrace::file("bfcache-ui"))
+    {
+        fprintf(file, "didCacheBackForwardItem item=%s page=%llu pid=%d\n", itemID.toString().utf8().data(), identifier().toUInt64(), legacyMainFrameProcess().processID());
+        fclose(file);
+    }
     RefPtr item = backForwardItemForIdentifierFromWebContent(backForwardList(), itemID);
     if (!item) {
         WEBPAGEPROXY_RELEASE_LOG_ERROR(ProcessSwapping, "didCacheBackForwardItem: unknown itemID %" PUBLIC_LOG_STRING, itemID.toString().utf8());

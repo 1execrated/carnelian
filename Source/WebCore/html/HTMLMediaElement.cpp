@@ -700,6 +700,10 @@ HTMLMediaElement::HTMLMediaElement(const QualifiedName& tagName, Document& docum
     , m_remote(RemotePlayback::create(*this))
 #endif
 {
+    if (FILE* file = diagnosticTraceFile("media-life")) {
+        fprintf(file, "mediaelement ctor this=%p doc=%p\n", static_cast<void*>(this), static_cast<void*>(&document));
+        fclose(file);
+    }
     RefPtr page = document.page();
     m_shouldAudioPlaybackRequireUserGesture = page && page->requiresUserGestureForAudioPlayback() && !processingUserGestureForMedia();
     bool videoNeedsUserGesturePerPage = page && page->requiresUserGestureForVideoPlayback();

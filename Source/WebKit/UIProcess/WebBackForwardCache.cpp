@@ -37,6 +37,24 @@
 #include "WebProcessProxy.h"
 #include "WebsiteDataStore.h"
 #include <wtf/TZoneMallocInlines.h>
+#include <cstdio>
+#include <cstdlib>
+
+// row 58 floor investigation, 2026.12.20: opt-in trace of the ui-side cache so the retention
+// question is answered by reading the cache, not by guessing. same guarded pattern as the
+// other ports; nothing is written unless WEBKIT_TRACE_DIR is set.
+#ifndef WEBKIT_DIAGNOSTIC_TRACE_FILE
+#define WEBKIT_DIAGNOSTIC_TRACE_FILE
+inline FILE* diagnosticTraceFile(const char* topic)
+{
+    static const char* directory = getenv("WEBKIT_TRACE_DIR");
+    if (!directory || !*directory)
+        return nullptr;
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/%s.txt", directory, topic);
+    return fopen(path, "a");
+}
+#endif
 
 namespace WebKit {
 
@@ -66,11 +84,23 @@ inline void WebBackForwardCache::removeOldestEntry()
 {
     ASSERT(!m_itemsWithCachedPage.isEmptyIgnoringNullReferences());
     if (RefPtr item = m_itemsWithCachedPage.tryTakeFirst())
+    {
+        if (FILE* file = diagnosticTraceFile("bfcache-ui"))
+        {
+            fprintf(file, "removeOldestEntry item=%s size=%u/%u\n", item->identifier().toString().utf8().data(), size(), m_capacity);
+            fclose(file);
+        }
         item->setBackForwardCacheEntry(nullptr);
+    }
 }
 
 void WebBackForwardCache::setCapacity(WebProcessPool& pool, unsigned capacity)
 {
+    if (FILE* file = diagnosticTraceFile("bfcache-ui"))
+    {
+        fprintf(file, "setCapacity %u -> %u (size %u)\n", m_capacity, capacity, size());
+        fclose(file);
+    }
     if (m_capacity == capacity)
         return;
 
@@ -90,6 +120,11 @@ void WebBackForwardCache::addEntry(WebBackForwardListItem& item, Ref<WebBackForw
 {
     ASSERT(capacity());
 
+    if (FILE* file = diagnosticTraceFile("bfcache-ui"))
+    {
+        fprintf(file, "addEntry item=%s hasSuspendedPage=%d size=%u/%u\n", item.identifier().toString().utf8().data(), !!item.suspendedPage(), size(), m_capacity);
+        fclose(file);
+    }
     if (item.backForwardCacheEntry()) {
         ASSERT(m_itemsWithCachedPage.contains(item));
         m_itemsWithCachedPage.remove(item);
@@ -128,6 +163,11 @@ void WebBackForwardCache::addEntry(WebBackForwardListItem& item, WebCore::Proces
 void WebBackForwardCache::removeEntry(WebBackForwardListItem& item)
 {
     ASSERT(m_itemsWithCachedPage.contains(item));
+    if (FILE* file = diagnosticTraceFile("bfcache-ui"))
+    {
+        fprintf(file, "removeEntry item=%s size=%u/%u\n", item.identifier().toString().utf8().data(), size(), m_capacity);
+        fclose(file);
+    }
     m_itemsWithCachedPage.remove(item);
     RELEASE_LOG(BackForwardCache, "WebBackForwardCache::removeEntry: item=%s, size=%u/%u", item.identifier().toString().utf8(), size(), capacity());
     item.setBackForwardCacheEntry(nullptr); // item may be dead after this call.
@@ -249,6 +289,11 @@ void WebBackForwardCache::clear()
 
 void WebBackForwardCache::pruneToSize(unsigned newSize)
 {
+    if (FILE* file = diagnosticTraceFile("bfcache-ui"))
+    {
+        fprintf(file, "pruneToSize(%u) size=%u/%u\n", newSize, size(), m_capacity);
+        fclose(file);
+    }
     RELEASE_LOG(BackForwardCache, "WebBackForwardCache::pruneToSize(%u)", newSize);
     while (size() > newSize)
         removeOldestEntry();

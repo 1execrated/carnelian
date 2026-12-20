@@ -26,6 +26,24 @@
 #include "config.h"
 #include "BackForwardCache.h"
 
+#include <cstdio>
+#include <cstdlib>
+
+// row 58 floor investigation, 2026.12.20: opt-in trace of the web-side cache decision, same
+// guarded pattern as the other ports; nothing is written unless WEBKIT_TRACE_DIR is set.
+#ifndef WEBKIT_DIAGNOSTIC_TRACE_FILE
+#define WEBKIT_DIAGNOSTIC_TRACE_FILE
+inline FILE* diagnosticTraceFile(const char* topic)
+{
+    static const char* directory = getenv("WEBKIT_TRACE_DIR");
+    if (!directory || !*directory)
+        return nullptr;
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/%s.txt", directory, topic);
+    return fopen(path, "a");
+}
+#endif
+
 #include "BackForwardController.h"
 #include "CachedPage.h"
 #include "DeviceMotionController.h"
@@ -240,6 +258,11 @@ static bool canCachePage(Page& page)
 
     auto logResult = makeScopeExit([&] {
         PCLOG(isCacheable ? " Page CAN be cached\n--------"_s : " Page CANNOT be cached\n--------"_s);
+        if (FILE* file = diagnosticTraceFile("bfcache-web"))
+        {
+            fprintf(file, "canCachePage verdict=%s\n", isCacheable ? "CAN" : "CANNOT");
+            fclose(file);
+        }
         diagnosticLoggingClient->logDiagnosticMessageWithResult(DiagnosticLoggingKeys::backForwardCacheKey(), DiagnosticLoggingKeys::canCacheKey(), isCacheable ? DiagnosticLoggingResultPass : DiagnosticLoggingResultFail, ShouldSample::No);
     });
 
@@ -273,6 +296,11 @@ static bool canCachePage(Page& page)
             if (!element.paused())
                 isPlayingMedia = true;
         });
+        if (FILE* file = diagnosticTraceFile("bfcache-web"))
+        {
+            fprintf(file, "media-gate isPlayingMedia=%d\n", isPlayingMedia ? 1 : 0);
+            fclose(file);
+        }
         if (isPlayingMedia) {
             PCLOG("   -Page is playing media"_s);
             logBackForwardCacheFailureDiagnosticMessage(diagnosticLoggingClient, DiagnosticLoggingKeys::pageContainsMediaEngineKey());
@@ -398,6 +426,11 @@ void BackForwardCache::dump() const
 
 bool BackForwardCache::canCache(Page& page) const
 {
+    if (FILE* file = diagnosticTraceFile("bfcache-web"))
+    {
+        fprintf(file, "canCache enter maxSize=%u underPressure=%d\n", m_maxSize, MemoryPressureHandler::singleton().isUnderMemoryPressure() ? 1 : 0);
+        fclose(file);
+    }
     if (!m_maxSize) {
         logBackForwardCacheFailureDiagnosticMessage(&page, DiagnosticLoggingKeys::isDisabledKey());
         return false;
@@ -569,6 +602,11 @@ bool BackForwardCache::addIfCacheable(BackForwardFrameItemIdentifier identifier,
     ASSERT(page.hasAnyLocalFrame());
 
     auto cachedPage = trySuspendPage(page, ForceSuspension::No);
+    if (FILE* file = diagnosticTraceFile("bfcache-web"))
+    {
+        fprintf(file, "addIfCacheable frameItem=%s suspended=%d\n", identifier.toString().utf8().data(), cachedPage ? 1 : 0);
+        fclose(file);
+    }
     if (!cachedPage)
         return false;
 

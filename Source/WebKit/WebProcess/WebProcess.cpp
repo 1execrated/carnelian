@@ -158,6 +158,9 @@ inline FILE* diagnosticTraceFile(const char* topic)
 #include <WebCore/DNS.h>
 #include <WebCore/DatabaseManager.h>
 #include <WebCore/DatabaseTracker.h>
+#include <WebCore/Frame.h>
+#include <WebCore/Document.h>
+#include <WebCore/FrameDestructionObserverInlines.h>
 #include <WebCore/DeprecatedGlobalSettings.h>
 #include <WebCore/DiagnosticLoggingClient.h>
 #include <WebCore/DiagnosticLoggingKeys.h>
@@ -2015,6 +2018,20 @@ void WebProcess::releaseMemory(CompletionHandler<void()>&& completionHandler)
     // the process wide half still runs, and it is the half that collects garbage and drops jit code. it is
     // conservative whenever a visible page lives here, for the same reason.
     MemoryPressureHandler::singleton().releaseMemory(visiblePages ? Critical::No : Critical::Yes, Synchronous::Yes);
+    // row 58 floor investigation, 2026.12.20: census of every live document in this process at each
+    // release - url, refcount, whether it still has a frame. a document that survives a navigation
+    // that refused it the back/forward cache shows up here with its retainer count.
+    if (FILE* file = diagnosticTraceFile("mp-errors"))
+    {
+        fprintf(file, "document-census count=%u\n", WebCore::Document::allDocumentsMap().size());
+        for (auto& weak : WebCore::Document::allDocuments()) {
+            if (RefPtr document = weak.get()) {
+                auto urlUtf8 = document->url().string().utf8();
+                fprintf(file, "  doc this=%p refs=%u frame=%d url=%s\n", static_cast<void*>(document.get()), document->refCount(), document->frame() ? 1 : 0, urlUtf8.data());
+            }
+        }
+        fclose(file);
+    }
 #if PLATFORM(WIN)
     // Nothing in this port returns free malloc pages to the OS: bmalloc::api::scavenge() exists and no caller in
     // WebKit or WebCore makes one. Measured on the web process playing a 1080p60 stream, its private commitment sat

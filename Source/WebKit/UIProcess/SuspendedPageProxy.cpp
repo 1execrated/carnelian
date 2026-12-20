@@ -26,6 +26,23 @@
 #include "config.h"
 #include "SuspendedPageProxy.h"
 
+#include <cstdio>
+#include <cstdlib>
+
+// row 58 floor investigation, 2026.12.20: opt-in trace, same guarded pattern as the other ports.
+#ifndef WEBKIT_DIAGNOSTIC_TRACE_FILE
+#define WEBKIT_DIAGNOSTIC_TRACE_FILE
+inline FILE* diagnosticTraceFile(const char* topic)
+{
+    static const char* directory = getenv("WEBKIT_TRACE_DIR");
+    if (!directory || !*directory)
+        return nullptr;
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/%s.txt", directory, topic);
+    return fopen(path, "a");
+}
+#endif
+
 #include "APINavigation.h"
 #include "APIPageConfiguration.h"
 #include "BrowsingContextGroup.h"
@@ -137,6 +154,11 @@ static const MessageNameSet& messageNamesToIgnoreWhileSuspended()
 
 Ref<SuspendedPageProxy> SuspendedPageProxy::create(WebPageProxy& page, Ref<WebProcessProxy>&& process, Ref<WebFrameProxy>&& mainFrame, Ref<BrowsingContextGroup>&& browsingContextGroup)
 {
+    if (FILE* file = diagnosticTraceFile("bfcache-ui"))
+    {
+        fprintf(file, "SuspendedPageProxy::create page=%llu pid=%d\n", page.identifier().toUInt64(), process->processID());
+        fclose(file);
+    }
     return adoptRef(*new SuspendedPageProxy(page, WTF::move(process), WTF::move(mainFrame), WTF::move(browsingContextGroup)));
 }
 
@@ -223,6 +245,11 @@ SuspendedPageProxy::~SuspendedPageProxy()
 
 void SuspendedPageProxy::teardown()
 {
+    if (FILE* file = diagnosticTraceFile("bfcache-ui"))
+    {
+        fprintf(file, "SuspendedPageProxy::teardown this=%p pid=%d state=%d\n", static_cast<void*>(this), m_process->processID(), static_cast<int>(m_suspensionState));
+        fclose(file);
+    }
     allSuspendedPages().remove(*this);
 
     if (RefPtr page = m_page.get()) {

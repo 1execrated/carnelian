@@ -3774,6 +3774,11 @@ void Document::destroyRenderTree()
 
 void Document::willBeRemovedFromFrame()
 {
+    if (FILE* file = diagnosticTraceFile("media-life")) {
+        auto urlUtf8 = url().string().utf8();
+        fprintf(file, "willBeRemovedFromFrame this=%p refs=%u prepared=%d url=%s\n", static_cast<void*>(this), refCount(), m_hasPreparedForDestruction ? 1 : 0, urlUtf8.data());
+        fclose(file);
+    }
     if (m_hasPreparedForDestruction)
         return;
 

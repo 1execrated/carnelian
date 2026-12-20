@@ -69,6 +69,13 @@ Ref<DrawingAreaProxyWC> DrawingAreaProxyWC::create(WebPageProxy& page, WebProces
 
 DrawingAreaProxyWC::DrawingAreaProxyWC(WebPageProxy& webPageProxy, WebProcessProxy& webProcessProxy)
     : DrawingAreaProxy(webPageProxy, webProcessProxy)
+    , m_exitACRepaintTimer([this] {
+        // issues.md row 59: deferred full repaint after the page left accelerated compositing mode.
+        // member destruction cancels the timer, so the captured this cannot outlive the object.
+        if (FILE* file = diagnosticTraceFile("nav59")) { fprintf(file, "uiExitRepaint fire\n"); fclose(file); }
+        if (RefPtr page = this->page())
+            page->setViewNeedsDisplay(WebCore::Region(WebCore::IntRect({ }, page->viewSize())));
+    })
 {
 }
 
@@ -76,6 +83,10 @@ void DrawingAreaProxyWC::paint(PlatformPaintContextPtr context, const WebCore::I
 {
     unpaintedRegion = rect;
 
+    if (FILE* file = diagnosticTraceFile("nav59")) {
+        fprintf(file, "uiDAPAINT backingStore=%d rect=%d,%d %dx%d\n", m_backingStore ? 1 : 0, rect.x(), rect.y(), rect.width(), rect.height());
+        fclose(file);
+    }
     if (!m_backingStore)
         return;
     m_backingStore->paint(context, rect);
@@ -109,10 +120,19 @@ void DrawingAreaProxyWC::update(uint64_t backingStoreStateID, UpdateInfo&& updat
     // where the page is alive and nothing paints is either this function never being called or the answer never
     // arriving. the count here and the count in the web process say which.
     static unsigned s_updatesReceived = 0;
-    if (++s_updatesReceived <= 20 || !(s_updatesReceived % 30)) {
+    if (++s_updatesReceived <= 40 || !(s_updatesReceived % 10)) {
         if (FILE* file = diagnosticTraceFile("scene-ack")) {
             fprintf(file, "ui update recv=%u stateID=%llu current=%llu\n", s_updatesReceived,
                 static_cast<unsigned long long>(backingStoreStateID), static_cast<unsigned long long>(m_currentBackingStoreStateID));
+            fclose(file);
+        }
+    }
+    static unsigned s_uiUpdateLogged = 0;
+    if (++s_uiUpdateLogged <= 40 || !(s_uiUpdateLogged % 10)) {
+        if (FILE* file = diagnosticTraceFile("nav59")) {
+            fprintf(file, "uiUpdate n=%u id=%llu cur=%llu incorporate=%d\n", s_uiUpdateLogged,
+                static_cast<unsigned long long>(backingStoreStateID), static_cast<unsigned long long>(m_currentBackingStoreStateID),
+                backingStoreStateID == m_currentBackingStoreStateID ? 1 : 0);
             fclose(file);
         }
     }
@@ -123,11 +143,33 @@ void DrawingAreaProxyWC::update(uint64_t backingStoreStateID, UpdateInfo&& updat
 
 void DrawingAreaProxyWC::enterAcceleratedCompositingMode(uint64_t backingStoreStateID, const LayerTreeContext&)
 {
+    if (FILE* file = diagnosticTraceFile("nav59")) { fprintf(file, "uiEnterAC stateID=%llu\n", static_cast<unsigned long long>(backingStoreStateID)); fclose(file); }
+    m_presentsViaGPU = true;
     discardBackingStore();
+}
+
+void DrawingAreaProxyWC::exitAcceleratedCompositingMode(uint64_t, UpdateInfo&&)
+{
+    if (FILE* file = diagnosticTraceFile("nav59")) { fprintf(file, "uiExitAC\n"); fclose(file); }
+    m_presentsViaGPU = false;
+    // issues.md row 59: the web process suspends the gpu-side scene when the page leaves accelerated
+    // compositing mode (the layer tree host is kept, not released). kick a full repaint on a short
+    // timer anyway: a static page's single first paint can otherwise be lost to the transition and
+    // the view stays on the old frame (the youtube -> about:blank repro). discarding the backing
+    // store forces the next update to re-incorporate into a fresh one.
+    discardBackingStore();
+    m_exitACRepaintTimer.startOneShot(WTF::Seconds(0.150));
 }
 
 void DrawingAreaProxyWC::incorporateUpdate(UpdateInfo&& updateInfo)
 {
+    if (FILE* file = diagnosticTraceFile("nav59")) {
+        fprintf(file, "uiIncorporate bounds=%d,%d %dx%d rects=%zu handle=%d\n",
+            updateInfo.updateRectBounds.x(), updateInfo.updateRectBounds.y(),
+            updateInfo.updateRectBounds.width(), updateInfo.updateRectBounds.height(),
+            updateInfo.updateRects.size(), updateInfo.bitmapHandle ? 1 : 0);
+        fclose(file);
+    }
     if (updateInfo.updateRectBounds.isEmpty())
         return;
 

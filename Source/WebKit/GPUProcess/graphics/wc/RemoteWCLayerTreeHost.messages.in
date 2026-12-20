@@ -29,6 +29,7 @@
 ]
 messages -> RemoteWCLayerTreeHost {
     Update(struct WebKit::WCUpdateInfo updateInfo) -> (std::optional<WebKit::UpdateInfo> updateInfo)
+    SetSuspended(bool suspended)
 }
 
 #endif // USE(GRAPHICS_LAYER_WC)

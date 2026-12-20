@@ -70,6 +70,14 @@ GPUProcessConnection& RemoteWCLayerTreeHostProxy::ensureGPUProcessConnection()
     return WebProcess::singleton().ensureGPUProcessConnection();
 }
 
+void RemoteWCLayerTreeHostProxy::setSuspended(bool suspended)
+{
+    // issues.md row 59: must carry the host's destination id like update() does (messageSenderDestinationID);
+    // sending to destination 0 makes the gpu process treat it as an invalid message and tear down the connection.
+    if (auto gpuProcessConnection = m_gpuProcessConnection.get())
+        gpuProcessConnection->connection().send(Messages::RemoteWCLayerTreeHost::SetSuspended(suspended), messageSenderDestinationID());
+}
+
 void RemoteWCLayerTreeHostProxy::disconnectGpuProcessIfNeeded()
 {
     if (auto gpuProcessConnection = std::exchange(m_gpuProcessConnection, nullptr).get()) {

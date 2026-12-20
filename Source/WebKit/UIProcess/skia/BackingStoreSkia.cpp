@@ -24,6 +24,23 @@
  */
 
 #include "config.h"
+#include <cstdio>
+#include <cstdlib>
+
+// opt-in diagnostic trace helper, same guarded definition as the other patched files.
+#ifndef WEBKIT_DIAGNOSTIC_TRACE_FILE
+#define WEBKIT_DIAGNOSTIC_TRACE_FILE
+inline FILE* diagnosticTraceFile(const char* topic)
+{
+    static const char* directory = getenv("WEBKIT_TRACE_DIR");
+    if (!directory || !*directory)
+        return nullptr;
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/%s.txt", directory, topic);
+    return fopen(path, "a");
+}
+#endif
+
 #include "BackingStore.h"
 
 #if USE(SKIA)
@@ -50,6 +67,10 @@ BackingStore::~BackingStore() = default;
 
 void BackingStore::paint(PlatformPaintContextPtr cr, const WebCore::IntRect& rect)
 {
+    if (FILE* file = diagnosticTraceFile("nav59")) {
+        fprintf(file, "uiBSPaint rect=%d,%d %dx%d\n", rect.x(), rect.y(), rect.width(), rect.height());
+        fclose(file);
+    }
     cr->save();
     cr->scale(1 / m_deviceScaleFactor, 1 / m_deviceScaleFactor);
     WebCore::IntRect scaledRect { rect };
@@ -63,10 +84,18 @@ void BackingStore::paint(PlatformPaintContextPtr cr, const WebCore::IntRect& rec
 void BackingStore::incorporateUpdate(UpdateInfo&& updateInfo)
 {
     ASSERT(m_size == updateInfo.viewSize);
+    if (FILE* file = diagnosticTraceFile("nav59")) {
+        fprintf(file, "uiBSIncorporate handle=%d\n", updateInfo.bitmapHandle ? 1 : 0);
+        fclose(file);
+    }
     if (!updateInfo.bitmapHandle)
         return;
 
     auto bitmap = WebCore::ShareableBitmap::create(WTF::move(*updateInfo.bitmapHandle));
+    if (FILE* file = diagnosticTraceFile("nav59")) {
+        fprintf(file, "uiBSIncorporate bitmap=%d\n", bitmap ? 1 : 0);
+        fclose(file);
+    }
     if (!bitmap)
         return;
 

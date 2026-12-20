@@ -75,6 +75,7 @@ using namespace WebCore;
 DrawingAreaWC::DrawingAreaWC(WebPage& webPage, const WebPageCreationParameters& parameters)
     : DrawingArea(parameters.drawingAreaIdentifier, webPage)
     , m_remoteWCLayerTreeHostProxy(makeUniqueWithoutRefCountedCheck<RemoteWCLayerTreeHostProxy>(webPage, parameters.usesOffscreenRendering))
+    , m_usesOffscreenRendering(parameters.usesOffscreenRendering)
     , m_layerFactory(*this)
     , m_updateRenderingTimer(*this, &DrawingAreaWC::updateRendering)
     , m_commitQueue(WorkQueue::create("DrawingAreaWC CommitQueue"_s))
@@ -106,14 +107,49 @@ void DrawingAreaWC::updateRootLayers()
     triggerRenderingUpdate();
 }
 
+RemoteWCLayerTreeHostProxy& DrawingAreaWC::ensureRemoteWCLayerTreeHostProxy()
+{
+    if (!m_remoteWCLayerTreeHostProxy)
+        // raw new wrapped in the unique_ptr, the same construction makeUniqueWithoutRefCountedCheck
+        // does internally: that helper returns a const unique_ptr (it exists to initialize const
+        // members) and WTF::makeUnique refuses this RefCounted type, so neither can reassign.
+        m_remoteWCLayerTreeHostProxy = std::unique_ptr<RemoteWCLayerTreeHostProxy>(new RemoteWCLayerTreeHostProxy(m_webPage.get(), m_usesOffscreenRendering));
+    return *m_remoteWCLayerTreeHostProxy;
+}
+
 void DrawingAreaWC::setRootCompositingLayer(WebCore::Frame& frame, GraphicsLayer* rootGraphicsLayer)
 {
+    if (FILE* file = diagnosticTraceFile("nav59")) {
+        bool contentBefore = false;
+        for (auto& rootLayer : m_rootLayers)
+            if (rootLayer.frameID == frame.frameID() && rootLayer.contentLayer)
+                contentBefore = true;
+        fprintf(file, "srcl enter=%d frame=%llu contentBefore=%d roots=%zu\n", rootGraphicsLayer ? 1 : 0,
+            static_cast<unsigned long long>(frame.frameID().toUInt64()), contentBefore ? 1 : 0, m_rootLayers.size());
+        fclose(file);
+    }
     for (auto& rootLayer : m_rootLayers) {
         if (rootLayer.frameID == frame.frameID())
             rootLayer.contentLayer = rootGraphicsLayer;
     }
-    if (rootGraphicsLayer)
+    if (rootGraphicsLayer) {
+        // issues.md row 59: entering accelerated compositing mode resumes the gpu scene if a previous
+        // exit suspended it. the host itself is created lazily on the first update, so a fresh proxy
+        // simply has nothing to resume.
+        ensureRemoteWCLayerTreeHostProxy().setSuspended(false);
         send(Messages::DrawingAreaProxy::EnterAcceleratedCompositingMode(m_backingStoreStateID, { }));
+    } else if (m_remoteWCLayerTreeHostProxy) {
+        // issues.md row 59: leaving accelerated compositing mode suspends the gpu scene instead of
+        // releasing it. the scene stops presenting - the hwnd's swap chain stays alive but idle - so
+        // gdi painting of the non-accelerated page is visible over the bitblt front buffer, and the
+        // scene's layer map stays intact, so re-entering accelerated compositing mode resumes
+        // presenting against the deltas that accumulated while suspended. releasing and recreating
+        // the host instead lost the root layer (the web process only ever sends deltas, and the root
+        // layer's add was already consumed by the old host), so the recreated scene never presented
+        // again.
+        m_remoteWCLayerTreeHostProxy->setSuspended(true);
+        send(Messages::DrawingAreaProxy::ExitAcceleratedCompositingMode(m_backingStoreStateID, UpdateInfo()));
+    }
     updateRootLayers();
 }
 
@@ -152,6 +188,10 @@ bool DrawingAreaWC::shouldUseTiledBackingForFrameView(const WebCore::LocalFrameV
 
 void DrawingAreaWC::setLayerTreeStateIsFrozen(bool isFrozen)
 {
+    if (FILE* file = diagnosticTraceFile("nav59")) {
+        fprintf(file, "freeze frozen=%d was=%d\n", isFrozen ? 1 : 0, m_isRenderingSuspended ? 1 : 0);
+        fclose(file);
+    }
     if (m_isRenderingSuspended == isFrozen)
         return;
     m_isRenderingSuspended = isFrozen;
@@ -163,6 +203,10 @@ void DrawingAreaWC::setLayerTreeStateIsFrozen(bool isFrozen)
 
 void DrawingAreaWC::updateGeometryWC(uint64_t backingStoreStateID, IntSize viewSize, float deviceScaleFactor, float intrinsicDeviceScaleFactor)
 {
+    if (FILE* file = diagnosticTraceFile("nav59")) {
+        fprintf(file, "geom %dx%d stateID=%llu\n", viewSize.width(), viewSize.height(), static_cast<unsigned long long>(backingStoreStateID));
+        fclose(file);
+    }
     m_backingStoreStateID = backingStoreStateID;
     m_webPage->setDeviceScaleFactor(deviceScaleFactor);
     m_webPage->setIntrinsicDeviceScaleFactor(intrinsicDeviceScaleFactor);
@@ -171,6 +215,14 @@ void DrawingAreaWC::updateGeometryWC(uint64_t backingStoreStateID, IntSize viewS
 
 void DrawingAreaWC::setNeedsDisplay()
 {
+    static unsigned s_sndCalls = 0;
+    ++s_sndCalls;
+    if (s_sndCalls <= 40 || !(s_sndCalls % 15)) {
+        if (FILE* file = diagnosticTraceFile("nav59")) {
+            fprintf(file, "sndFull n=%u\n", s_sndCalls);
+            fclose(file);
+        }
+    }
     m_dirtyRegion = m_webPage->bounds();
     m_scrollRect = { };
     m_scrollOffset = { };
@@ -179,7 +231,16 @@ void DrawingAreaWC::setNeedsDisplay()
 
 void DrawingAreaWC::setNeedsDisplayInRect(const IntRect& rect)
 {
-    if (isCompositingMode())
+    static unsigned s_sndrCalls = 0;
+    ++s_sndrCalls;
+    bool acMode = isCompositingMode();
+    if (s_sndrCalls <= 40 || !(s_sndrCalls % 15)) {
+        if (FILE* file = diagnosticTraceFile("nav59")) {
+            fprintf(file, "sndr n=%u ac=%d rect=%d,%d %dx%d\n", s_sndrCalls, acMode ? 1 : 0, rect.x(), rect.y(), rect.width(), rect.height());
+            fclose(file);
+        }
+    }
+    if (acMode)
         return;
     IntRect dirtyRect = rect;
     dirtyRect.intersect(m_webPage->bounds());
@@ -189,6 +250,14 @@ void DrawingAreaWC::setNeedsDisplayInRect(const IntRect& rect)
 
 void DrawingAreaWC::scroll(const IntRect& scrollRect, const IntSize& scrollDelta)
 {
+    static unsigned s_scrollCalls = 0;
+    ++s_scrollCalls;
+    if (s_scrollCalls <= 40 || !(s_scrollCalls % 15)) {
+        if (FILE* file = diagnosticTraceFile("nav59")) {
+            fprintf(file, "scroll n=%u ac=%d\n", s_scrollCalls, isCompositingMode() ? 1 : 0);
+            fclose(file);
+        }
+    }
     if (isCompositingMode())
         return;
 
@@ -230,7 +299,7 @@ void DrawingAreaWC::triggerRenderingUpdate()
     // the last one. a stall where the page is alive but nothing paints is exactly this flag never clearing.
     static unsigned s_triggerCalls = 0;
     ++s_triggerCalls;
-    if (s_triggerCalls <= 20 || !(s_triggerCalls % 30)) {
+    if (s_triggerCalls <= 40 || !(s_triggerCalls % 15)) {
         if (FILE* file = diagnosticTraceFile("scene-repaints")) {
             fprintf(file, "trigger %u suspended=%d waitDidUpdate=%d deferred=%d\n", s_triggerCalls,
                 m_isRenderingSuspended ? 1 : 0, m_waitDidUpdate ? 1 : 0, m_hasDeferredRenderingUpdate ? 1 : 0);
@@ -256,6 +325,15 @@ bool DrawingAreaWC::isCompositingMode()
 
 void DrawingAreaWC::updateRendering()
 {
+    static unsigned s_updCalls = 0;
+    ++s_updCalls;
+    if (s_updCalls <= 40 || !(s_updCalls % 15)) {
+        if (FILE* file = diagnosticTraceFile("nav59")) {
+            fprintf(file, "upd n=%u ac=%d wait=%d susp=%d dirty=%d\n", s_updCalls, isCompositingMode() ? 1 : 0,
+                m_waitDidUpdate ? 1 : 0, m_isRenderingSuspended ? 1 : 0, m_dirtyRegion.isEmpty() ? 0 : 1);
+            fclose(file);
+        }
+    }
     if (m_isRenderingSuspended) {
         m_hasDeferredRenderingUpdate = true;
         return;
@@ -270,7 +348,9 @@ void DrawingAreaWC::updateRendering()
     m_waitDidUpdate = true;
 
     Ref webPage = m_webPage.get();
+    if (FILE* file = diagnosticTraceFile("nav59")) { fprintf(file, "upd webcore begin n=%u\n", s_updCalls); fclose(file); }
     webPage->updateRendering();
+    if (FILE* file = diagnosticTraceFile("nav59")) { fprintf(file, "upd webcore end n=%u\n", s_updCalls); fclose(file); }
     webPage->flushPendingEditorStateUpdate();
 
     OptionSet<FinalizeRenderingUpdateFlags> flags;
@@ -287,6 +367,14 @@ void DrawingAreaWC::updateRendering()
 
 void DrawingAreaWC::sendUpdateAC()
 {
+    static unsigned s_acCalls = 0;
+    ++s_acCalls;
+    if (s_acCalls <= 40 || !(s_acCalls % 15)) {
+        if (FILE* file = diagnosticTraceFile("nav59")) {
+            fprintf(file, "acSend n=%u proxy=%d roots=%zu\n", s_acCalls, m_remoteWCLayerTreeHostProxy ? 1 : 0, m_rootLayers.size());
+            fclose(file);
+        }
+    }
     bool didProcessMainFrame = false;
     Borrow rootLayers = m_rootLayers;
     for (size_t i = 0; i < rootLayers->size(); i++) {
@@ -323,6 +411,15 @@ void DrawingAreaWC::sendUpdateAC()
             RunLoop::mainSingleton().dispatch([this, weakThis = WTF::move(weakThis), stateID, updateInfo = WTF::move(updateInfo), willCallDisplayDidRefresh]() mutable {
                 if (!weakThis)
                     return;
+                if (!m_remoteWCLayerTreeHostProxy) {
+                    if (FILE* file = diagnosticTraceFile("nav59")) { fprintf(file, "acDrop proxyNull refresh=%d\n", willCallDisplayDidRefresh ? 1 : 0); fclose(file); }
+                    // the host was released when the page left accelerated compositing mode (issues.md
+                    // row 59); this in-flight update is moot, but the refresh must still be answered or
+                    // the web process's paint loop stalls.
+                    if (willCallDisplayDidRefresh)
+                        displayDidRefresh();
+                    return;
+                }
                 m_remoteWCLayerTreeHostProxy->update(WTF::move(updateInfo), [this, weakThis = WTF::move(weakThis), stateID, willCallDisplayDidRefresh](std::optional<UpdateInfo> updateInfo) {
                     if (!weakThis)
                         return;
@@ -375,7 +472,16 @@ static bool shouldPaintBoundsRect(const IntRect& bounds, const Vector<IntRect, 1
 
 void DrawingAreaWC::sendUpdateNonAC()
 {
+    static unsigned s_nonacCalls = 0;
+    ++s_nonacCalls;
+    if (s_nonacCalls <= 40 || !(s_nonacCalls % 15)) {
+        if (FILE* file = diagnosticTraceFile("nav59")) {
+            fprintf(file, "nonac n=%u dirty=%d\n", s_nonacCalls, m_dirtyRegion.isEmpty() ? 0 : 1);
+            fclose(file);
+        }
+    }
     if (m_dirtyRegion.isEmpty()) {
+        if (FILE* file = diagnosticTraceFile("nav59")) { fprintf(file, "nonac EMPTY n=%u\n", s_nonacCalls); fclose(file); }
         displayDidRefresh();
         return;
     }
@@ -384,7 +490,9 @@ void DrawingAreaWC::sendUpdateNonAC()
     ASSERT(webPage->bounds().contains(bounds));
     IntSize bitmapSize = bounds.size();
     float deviceScaleFactor = webPage->corePage()->deviceScaleFactor();
+    if (FILE* file = diagnosticTraceFile("nav59")) { fprintf(file, "nonac pre-image n=%u %dx%d dsf=%f\n", s_nonacCalls, bitmapSize.width(), bitmapSize.height(), deviceScaleFactor); fclose(file); }
     auto image = createImageBuffer(bitmapSize, deviceScaleFactor);
+    if (FILE* file = diagnosticTraceFile("nav59")) { fprintf(file, "nonac post-image n=%u image=%d\n", s_nonacCalls, image ? 1 : 0); fclose(file); }
     auto rects = m_dirtyRegion.rects();
     if (shouldPaintBoundsRect(bounds, rects)) {
         rects.clear();
@@ -406,16 +514,23 @@ void DrawingAreaWC::sendUpdateNonAC()
     graphicsContext.translate(-bounds.x(), -bounds.y());
     for (const auto& rect : rects)
         webPage->drawRect(graphicsContext, rect);
+    if (FILE* file = diagnosticTraceFile("nav59")) { fprintf(file, "nonac post-draw n=%u\n", s_nonacCalls); fclose(file); }
     image->flushDrawingContextAsync();
+    if (FILE* file = diagnosticTraceFile("nav59")) { fprintf(file, "nonac post-flush n=%u\n", s_nonacCalls); fclose(file); }
 
     auto fence = m_webPage->ensureRemoteRenderingBackendProxy().flushImageBuffers();
+    if (FILE* file = diagnosticTraceFile("nav59")) { fprintf(file, "nonac post-backendflush n=%u\n", s_nonacCalls); fclose(file); }
 
     m_commitQueue->dispatch([this, weakThis = WeakPtr(*this), stateID = m_backingStoreStateID, updateInfo = WTF::move(updateInfo), image = WTF::move(image), fence = WTF::move(fence)]() mutable {
+        if (FILE* file = diagnosticTraceFile("nav59")) { fprintf(file, "nonac commitq enter n=%u\n", s_nonacCalls); fclose(file); }
         fence();
+        if (FILE* file = diagnosticTraceFile("nav59")) { fprintf(file, "nonac post-fence n=%u\n", s_nonacCalls); fclose(file); }
         RunLoop::mainSingleton().dispatch([this, weakThis = WTF::move(weakThis), stateID, updateInfo = WTF::move(updateInfo), image = WTF::move(image)]() mutable {
+            if (FILE* file = diagnosticTraceFile("nav59")) { fprintf(file, "nonac mainq enter n=%u\n", s_nonacCalls); fclose(file); }
             if (!weakThis)
                 return;
             if (stateID != m_backingStoreStateID) {
+                if (FILE* file = diagnosticTraceFile("nav59")) { fprintf(file, "nonac DROP cap=%llu cur=%llu\n", static_cast<unsigned long long>(stateID), static_cast<unsigned long long>(m_backingStoreStateID)); fclose(file); }
                 displayDidRefresh();
                 return;
             }
@@ -425,7 +540,9 @@ void DrawingAreaWC::sendUpdateNonAC()
                 if (auto handle = downcast<ImageBufferBackendHandleSharing>(*sharing).createBackendHandle())
                     updateInfo.bitmapHandle = std::get<ShareableBitmap::Handle>(WTF::move(*handle));
             }
+            if (FILE* file = diagnosticTraceFile("nav59")) { fprintf(file, "nonac post-handle n=%u\n", s_nonacCalls); fclose(file); }
 
+            if (FILE* file = diagnosticTraceFile("nav59")) { fprintf(file, "nonac SEND stateID=%llu\n", static_cast<unsigned long long>(stateID)); fclose(file); }
             send(Messages::DrawingAreaProxy::Update(stateID, WTF::move(updateInfo)));
         });
     });
@@ -459,9 +576,9 @@ void DrawingAreaWC::displayDidRefresh(MonotonicTime)
 {
     static unsigned s_didRefreshCalls = 0;
     ++s_didRefreshCalls;
-    if (!(s_didRefreshCalls % 30)) {
-        if (FILE* file = diagnosticTraceFile("scene-repaints")) {
-            fprintf(file, "didRefresh %u\n", s_didRefreshCalls);
+    if (s_didRefreshCalls <= 40 || !(s_didRefreshCalls % 15)) {
+        if (FILE* file = diagnosticTraceFile("nav59")) {
+            fprintf(file, "didRefresh n=%u waitWas=%d deferred=%d\n", s_didRefreshCalls, m_waitDidUpdate ? 1 : 0, m_hasDeferredRenderingUpdate ? 1 : 0);
             fclose(file);
         }
     }
@@ -475,6 +592,7 @@ void DrawingAreaWC::displayDidRefresh(MonotonicTime)
             m_forceRepaintCompletionHandler();
     }
     if (m_hasDeferredRenderingUpdate) {
+        if (FILE* file = diagnosticTraceFile("nav59")) { fprintf(file, "didRefresh RETRIGGER n=%u\n", s_didRefreshCalls); fclose(file); }
         m_hasDeferredRenderingUpdate = false;
         triggerRenderingUpdate();
     }

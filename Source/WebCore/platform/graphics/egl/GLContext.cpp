@@ -17,6 +17,23 @@
  */
 
 #include "config.h"
+#include <cstdio>
+#include <cstdlib>
+
+// opt-in diagnostic trace helper, same guarded definition as the other patched files.
+#ifndef WEBKIT_DIAGNOSTIC_TRACE_FILE
+#define WEBKIT_DIAGNOSTIC_TRACE_FILE
+inline FILE* diagnosticTraceFile(const char* topic)
+{
+    static const char* directory = getenv("WEBKIT_TRACE_DIR");
+    if (!directory || !*directory)
+        return nullptr;
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/%s.txt", directory, topic);
+    return fopen(path, "a");
+}
+#endif
+
 #include "GLContext.h"
 
 #include "GLDisplay.h"
@@ -173,6 +190,10 @@ std::unique_ptr<GLContext> GLContext::createWindowContext(GLDisplay& display, Ta
 
     if (surface == EGL_NO_SURFACE) {
         RELEASE_LOG_INFO(Compositing, "Cannot create EGL window surface: %s\n", lastErrorString());
+        if (FILE* file = diagnosticTraceFile("nav59")) {
+            fprintf(file, "glcontext windowsurface FAILED eglError=0x%x\n", eglGetError());
+            fclose(file);
+        }
         eglDestroyContext(eglDisplay, context);
         return nullptr;
     }
@@ -451,6 +472,10 @@ GLContext::GLContext(GLDisplay& display, EGLContext context, EGLSurface surface,
 
 GLContext::~GLContext()
 {
+    if (FILE* file = diagnosticTraceFile("nav59")) {
+        fprintf(file, "gpuGLContextDtor this=%p surface=%p context=%p\n", static_cast<void*>(this), static_cast<void*>(m_surface), static_cast<void*>(m_context));
+        fclose(file);
+    }
     if (auto display = m_display.get()) {
         // Thread-local contexts are destroyed when their thread exits, which can happen _while_ the main thread terminates the display.
         display->runIfNotTerminated([&](EGLDisplay eglDisplay) {
@@ -459,8 +484,13 @@ GLContext::~GLContext()
                 eglDestroyContext(eglDisplay, m_context);
             }
 
-            if (m_surface)
-                eglDestroySurface(eglDisplay, m_surface);
+            if (m_surface) {
+                EGLBoolean destroyResult = eglDestroySurface(eglDisplay, m_surface);
+                if (FILE* file = diagnosticTraceFile("nav59")) {
+                    fprintf(file, "gpuGLContextDtor eglDestroySurface ret=%d\n", static_cast<int>(destroyResult));
+                    fclose(file);
+                }
+            }
         });
     }
 

@@ -57,6 +57,10 @@ struct WCUpdateInfo;
 class WCScene {
     WTF_MAKE_TZONE_ALLOCATED(WCScene);
 public:
+    // issues.md row 59: while suspended the scene presents nothing. set from the stream work queue;
+    // read from any thread that asks for a repaint, hence atomic.
+    void setSuspended(bool suspended) { m_suspended.store(suspended); }
+
     WCScene(WebCore::ProcessIdentifier, bool usesOffscreenRendering);
     ~WCScene();
     void initialize(WCSceneContext&);
@@ -99,6 +103,7 @@ private:
     void* m_presentTickEvent { nullptr };
     RefPtr<WTF::Thread> m_presentTickThread;
     bool m_hasFrameState { false };
+    std::atomic<bool> m_suspended { false }; // issues.md row 59: see setSuspended
     WebCore::IntSize m_lastViewport;
     bool m_lastOffscreenFrame { false };
     Markable<WebCore::PlatformLayerIdentifier> m_rootLayerID;

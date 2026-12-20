@@ -81,7 +81,13 @@ WCSceneContext::WCSceneContext(uint64_t nativeWindow)
     swapIntervalLog(line);
 }
 
-WCSceneContext::~WCSceneContext() = default;
+WCSceneContext::~WCSceneContext()
+{
+    if (FILE* file = diagnosticTraceFile("nav59")) {
+        fprintf(file, "gpuSceneContextDtor ctx=%p\n", static_cast<void*>(this));
+        fclose(file);
+    }
+}
 
 bool WCSceneContext::makeContextCurrent()
 {

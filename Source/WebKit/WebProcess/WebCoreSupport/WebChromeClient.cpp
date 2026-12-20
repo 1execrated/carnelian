@@ -25,6 +25,23 @@
  */
 
 #include "config.h"
+#include <cstdio>
+#include <cstdlib>
+
+// opt-in diagnostic trace helper, same guarded definition as the other patched files.
+#ifndef WEBKIT_DIAGNOSTIC_TRACE_FILE
+#define WEBKIT_DIAGNOSTIC_TRACE_FILE
+inline FILE* diagnosticTraceFile(const char* topic)
+{
+    static const char* directory = getenv("WEBKIT_TRACE_DIR");
+    if (!directory || !*directory)
+        return nullptr;
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/%s.txt", directory, topic);
+    return fopen(path, "a");
+}
+#endif
+
 #include "WebChromeClient.h"
 
 #include "APIArray.h"
@@ -773,6 +790,14 @@ void WebChromeClient::invalidateRootView(const IntRect&)
 
 void WebChromeClient::invalidateContentsAndRootView(const IntRect& rect)
 {
+    static unsigned s_wcInvalidCalls = 0;
+    ++s_wcInvalidCalls;
+    if (s_wcInvalidCalls <= 40 || !(s_wcInvalidCalls % 15)) {
+        if (FILE* file = diagnosticTraceFile("nav59")) {
+            fprintf(file, "wcInvalid n=%u rect=%d,%d %dx%d\n", s_wcInvalidCalls, rect.x(), rect.y(), rect.width(), rect.height());
+            fclose(file);
+        }
+    }
     RefPtr page = m_page.get();
     if (!page)
         return;
@@ -1409,6 +1434,10 @@ RefPtr<WebCore::ShapeDetection::TextDetector> WebChromeClient::createTextDetecto
 
 void WebChromeClient::attachRootGraphicsLayer(LocalFrame& frame, GraphicsLayer* layer)
 {
+    if (FILE* file = diagnosticTraceFile("nav59")) {
+        fprintf(file, "attachRoot null=%d\n", layer ? 0 : 1);
+        fclose(file);
+    }
     RefPtr page = m_page.get();
     if (!page)
         return;

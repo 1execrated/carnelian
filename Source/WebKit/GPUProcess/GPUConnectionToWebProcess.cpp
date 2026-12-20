@@ -24,6 +24,23 @@
  */
 
 #include "config.h"
+#include <cstdio>
+#include <cstdlib>
+
+// opt-in diagnostic trace helper, same guarded definition as the other patched files.
+#ifndef WEBKIT_DIAGNOSTIC_TRACE_FILE
+#define WEBKIT_DIAGNOSTIC_TRACE_FILE
+inline FILE* diagnosticTraceFile(const char* topic)
+{
+    static const char* directory = getenv("WEBKIT_TRACE_DIR");
+    if (!directory || !*directory)
+        return nullptr;
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/%s.txt", directory, topic);
+    return fopen(path, "a");
+}
+#endif
+
 #include "GPUConnectionToWebProcess.h"
 
 #if ENABLE(GPU_PROCESS)
@@ -541,7 +558,15 @@ void GPUConnectionToWebProcess::createWCLayerTreeHost(WebKit::WCLayerTreeHostIde
 
 void GPUConnectionToWebProcess::releaseWCLayerTreeHost(WebKit::WCLayerTreeHostIdentifier identifier)
 {
+    if (FILE* file = diagnosticTraceFile("nav59")) {
+        fprintf(file, "gpuReleaseHost id=%llu mapSize=%zu\n", static_cast<unsigned long long>(identifier.toUInt64()), m_remoteWCLayerTreeHostMap.size());
+        fclose(file);
+    }
     m_remoteWCLayerTreeHostMap.remove(identifier);
+    if (FILE* file = diagnosticTraceFile("nav59")) {
+        fprintf(file, "gpuReleaseHost done mapSize=%zu\n", m_remoteWCLayerTreeHostMap.size());
+        fclose(file);
+    }
 }
 
 #if USE(GSTREAMER)

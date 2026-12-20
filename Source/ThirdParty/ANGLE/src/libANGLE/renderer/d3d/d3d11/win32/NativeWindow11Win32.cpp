@@ -44,7 +44,14 @@ NativeWindow11Win32::NativeWindow11Win32(EGLNativeWindowType window,
     : NativeWindow11(window), mDirectComposition(directComposition), mHasAlpha(hasAlpha)
 {}
 
-NativeWindow11Win32::~NativeWindow11Win32() = default;
+NativeWindow11Win32::~NativeWindow11Win32()
+{
+    if (FILE *file = carnelianNativeWindowTraceFile())
+    {
+        fprintf(file, "angle nativewindow dtor this=%p hwnd=%p\n", static_cast<void*>(this), static_cast<void*>(getNativeWindow()));
+        fclose(file);
+    }
+}
 
 bool NativeWindow11Win32::initialize()
 {
@@ -166,7 +173,14 @@ HRESULT NativeWindow11Win32::createSwapChain(ID3D11Device *device,
     angle::ComPtr<IDXGIFactory2> factory2 = angle::DynamicCastComObject<IDXGIFactory2>(factory);
     if (factory2 != nullptr)
     {
-        const bool bitbltPresent = getenv("WEBKIT_ANGLE_BITBLT_PRESENT") != nullptr;
+        // carnelian issues.md row 59: bitblt is the default now. the flip model permanently stops
+        // gdi drawing to the hwnd from reaching the screen after the first present, so every page
+        // that left accelerated compositing mode froze on the last presented frame; the bitblt model
+        // keeps gdi working, and with multiple buffers (above) its presents queue and measured the
+        // same 60/s at the same sub-millisecond cost as flip on this box. WEBKIT_ANGLE_FLIP_PRESENT=1
+        // gets the flip model back for comparison measurements only - it cannot support ac<->non-ac
+        // transitions.
+        const bool bitbltPresent = getenv("WEBKIT_ANGLE_FLIP_PRESENT") == nullptr;
         DXGI_SWAP_CHAIN_DESC1 swapChainDesc = {};
         swapChainDesc.Width                 = width;
         swapChainDesc.Height                = height;
@@ -176,7 +190,21 @@ HRESULT NativeWindow11Win32::createSwapChain(ID3D11Device *device,
         swapChainDesc.SampleDesc.Quality    = 0;
         swapChainDesc.BufferUsage =
             DXGI_USAGE_RENDER_TARGET_OUTPUT | DXGI_USAGE_SHADER_INPUT | DXGI_USAGE_BACK_BUFFER;
-        swapChainDesc.BufferCount = bitbltPresent ? 1 : 2;
+        // carnelian issues.md row 59: the bitblt model keeps GDI drawing to the hwnd visible (the
+        // flip model permanently stops it after the first present, which froze every page that
+        // left accelerated compositing mode on the last presented frame), but a single-buffer
+        // bitblt chain has no present queue and its Present blocked on this box, stalling the
+        // whole video path. multi-buffer SEQUENTIAL queues presents like the flip model does
+        // while staying in the GDI-compatible bitblt model. WEBKIT_ANGLE_BITBLT_BUFFERS overrides
+        // the count for measurement.
+        static const UINT bitbltBuffers = [] {
+            const char* value = getenv("WEBKIT_ANGLE_BITBLT_BUFFERS");
+            if (!value || !*value)
+                return 3u;
+            unsigned parsed = static_cast<unsigned>(atoi(value));
+            return parsed >= 1 && parsed <= 8 ? parsed : 3u;
+        }();
+        swapChainDesc.BufferCount = bitbltPresent ? bitbltBuffers : 2;
         swapChainDesc.Scaling     = DXGI_SCALING_STRETCH;
         swapChainDesc.SwapEffect =
             bitbltPresent ? DXGI_SWAP_EFFECT_SEQUENTIAL : DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;

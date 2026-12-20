@@ -53,6 +53,7 @@ public:
     ~RemoteWCLayerTreeHost();
     // message handlers
     void update(WCUpdateInfo&&, CompletionHandler<void(std::optional<WebKit::UpdateInfo>)>&&);
+    void setSuspended(bool suspended);
 
     void ref() const final { RefCounted::ref(); }
     void deref() const final { RefCounted::deref(); }

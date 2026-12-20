@@ -22,6 +22,19 @@
 
 namespace
 {
+FILE *carnelianSwapChainTraceFile()
+{
+    static const char *directory = getenv("WEBKIT_TRACE_DIR");
+    if (!directory || !*directory)
+        return nullptr;
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/angle-present.txt", directory);
+    return fopen(path, "a");
+}
+} // namespace
+
+namespace
+{
 FILE *carnelianPresentTraceFile()
 {
     static const char *directory = getenv("WEBKIT_TRACE_DIR");
@@ -132,6 +145,11 @@ SwapChain11::SwapChain11(Renderer11 *renderer,
 
 SwapChain11::~SwapChain11()
 {
+    if (FILE *file = carnelianSwapChainTraceFile())
+    {
+        fprintf(file, "angle swapchain dtor this=%p\n", static_cast<void*>(this));
+        fclose(file);
+    }
     release();
 }
 
@@ -139,6 +157,11 @@ void SwapChain11::release()
 {
     // TODO(jmadill): Should probably signal that the RenderTarget is dirty.
 
+    if (FILE *file = carnelianSwapChainTraceFile())
+    {
+        fprintf(file, "angle swapchain release this=%p has=%d\n", static_cast<void*>(this), mSwapChain.Get() ? 1 : 0);
+        fclose(file);
+    }
     mSwapChain1.Reset();
     mSwapChain.Reset();
     mKeyedMutex.Reset();

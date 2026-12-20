@@ -356,6 +356,11 @@ void WCScene::scheduleRepaint()
             fclose(file);
         }
     }
+    // issues.md row 59: a suspended scene presents nothing. the page left accelerated compositing
+    // mode, so gdi paints the view instead; a present here would blt the stale accelerated frame
+    // over it.
+    if (m_suspended.load())
+        return;
     if (!m_hasFrameState)
         return;
     if (m_presentTickTest) {
@@ -425,6 +430,10 @@ static void primaryDisplayInfo(WebCore::IntSize& size, double& hz)
 
 void WCScene::repaintLastFrame()
 {
+    // issues.md row 59: a repaint block dispatched before the suspend landed still runs on this
+    // queue after it; drop it here too so nothing presents while the page is non-accelerated.
+    if (m_suspended.load())
+        return;
     m_presentPaintInFlight = false;
     ++s_repaintsRan;
     static const bool presentLogEnabled = getenv("WEBKIT_PRESENT_LOG");
@@ -614,21 +623,33 @@ std::optional<UpdateInfo> WCScene::update(WCUpdateInfo&& update)
 
     for (auto& layerUpdate : update.changedLayers) {
         auto layer = m_layers.get(layerUpdate.id);
+        if (!layer) {
+            // issues.md row 59: a host recreated after an accelerated-compositing exit can receive
+            // deltas against a layer-id space it does not have; skip unknown ids instead of crashing.
+            continue;
+        }
         if (layerUpdate.changes & WCLayerChange::Children) {
-            layer->texmapLayer.setChildren(WTF::map(layerUpdate.children, [&](auto id) {
-                return &m_layers.get(id)->texmapLayer;
-            }));
+            Vector<WebCore::TextureMapperLayer*> children;
+            for (auto id : layerUpdate.children) {
+                if (auto* child = m_layers.get(id))
+                    children.append(&child->texmapLayer);
+            }
+            layer->texmapLayer.setChildren(WTF::move(children));
         }
         if (layerUpdate.changes & WCLayerChange::MaskLayer) {
             WebCore::TextureMapperLayer* maskLayer = nullptr;
-            if (layerUpdate.maskLayer)
-                maskLayer = &m_layers.get(*layerUpdate.maskLayer)->texmapLayer;
+            if (layerUpdate.maskLayer) {
+                if (auto* mask = m_layers.get(*layerUpdate.maskLayer))
+                    maskLayer = &mask->texmapLayer;
+            }
             layer->texmapLayer.setMaskLayer(maskLayer);
         }
         if (layerUpdate.changes & WCLayerChange::ReplicaLayer) {
             WebCore::TextureMapperLayer* replicaLayer = nullptr;
-            if (layerUpdate.replicaLayer)
-                replicaLayer = &m_layers.get(*layerUpdate.replicaLayer)->texmapLayer;
+            if (layerUpdate.replicaLayer) {
+                if (auto* replica = m_layers.get(*layerUpdate.replicaLayer))
+                    replicaLayer = &replica->texmapLayer;
+            }
             layer->texmapLayer.setReplicaLayer(replicaLayer);
         }
         if (layerUpdate.changes & WCLayerChange::Position)
@@ -776,7 +797,13 @@ std::optional<UpdateInfo> WCScene::update(WCUpdateInfo&& update)
     for (auto id : update.removedLayers)
         m_layers.remove(id);
 
-    auto rootLayer = &m_layers.get(*update.rootLayer)->texmapLayer;
+    auto* rootLayerEntry = m_layers.get(*update.rootLayer);
+    if (!rootLayerEntry) {
+        // issues.md row 59: unknown root layer id (recreated host receiving a stale delta); drop the
+        // update instead of dereferencing null. the web process answers displayDidRefresh either way.
+        return std::nullopt;
+    }
+    auto rootLayer = &rootLayerEntry->texmapLayer;
     rootLayer->applyAnimationsRecursively(MonotonicTime::now());
     s_lastLayersMs = (MonotonicTime::now() - updateStarted).milliseconds() - s_lastContextMs - s_lastReleaseMs;
 

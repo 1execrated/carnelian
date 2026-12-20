@@ -29,6 +29,7 @@
 
 #include "BackingStore.h"
 #include "DrawingAreaProxy.h"
+#include <WebCore/Timer.h>
 #include <wtf/RefCounted.h>
 #include <wtf/TZoneMallocInlines.h>
 
@@ -62,12 +63,20 @@ private:
     // message handers
     void update(uint64_t, UpdateInfo&&) override;
     void enterAcceleratedCompositingMode(uint64_t, const LayerTreeContext&) override;
+    void exitAcceleratedCompositingMode(uint64_t, UpdateInfo&&) override;
 
     void incorporateUpdate(UpdateInfo&&);
     void discardBackingStore();
 
+    bool presentsViaGPU() const override { return m_presentsViaGPU; }
+
     uint64_t m_currentBackingStoreStateID { 0 };
     std::optional<BackingStore> m_backingStore;
+    // carnelian issues.md row 59: set while accelerated compositing mode owns presentation.
+    bool m_presentsViaGPU { false };
+    // issues.md row 59: one-shot deferred full repaint after the page leaves accelerated compositing
+    // mode, fired once the gpu-side scene teardown that frees the hwnd has certainly completed.
+    WebCore::Timer m_exitACRepaintTimer;
 };
 
 } // namespace WebKit

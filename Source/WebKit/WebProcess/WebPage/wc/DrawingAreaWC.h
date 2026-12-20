@@ -77,6 +77,7 @@ private:
     RefPtr<WebCore::ImageBuffer> createImageBuffer(WebCore::FloatSize, float deviceScaleFactor) override;
 
     bool isCompositingMode();
+    RemoteWCLayerTreeHostProxy& ensureRemoteWCLayerTreeHostProxy();
     void updateRendering();
     void sendUpdateAC();
     void sendUpdateNonAC();
@@ -92,10 +93,13 @@ private:
     RootLayerInfo* rootLayerInfoWithFrameIdentifier(WebCore::FrameIdentifier);
 
     WebCore::GraphicsLayerClient m_rootLayerClient;
-    const std::unique_ptr<RemoteWCLayerTreeHostProxy> m_remoteWCLayerTreeHostProxy;
+    std::unique_ptr<RemoteWCLayerTreeHostProxy> m_remoteWCLayerTreeHostProxy;
+    bool m_usesOffscreenRendering { false };
     WCLayerFactory m_layerFactory;
     DoublyLinkedList<GraphicsLayerWC> m_liveGraphicsLayers;
     WebCore::Timer m_updateRenderingTimer;
+    // issues.md row 59: debounces the gpu host release on accelerated-compositing exit, so a transient
+    // exit during an AC->AC navigation does not destroy and recreate the scene.
     bool m_isRenderingSuspended { false };
     bool m_hasDeferredRenderingUpdate { false };
     bool m_inUpdateRendering { false };

@@ -25,6 +25,23 @@
  */
 
 #include "config.h"
+#include <cstdio>
+#include <cstdlib>
+
+// opt-in diagnostic trace helper, same guarded definition as the other patched files.
+#ifndef WEBKIT_DIAGNOSTIC_TRACE_FILE
+#define WEBKIT_DIAGNOSTIC_TRACE_FILE
+inline FILE* diagnosticTraceFile(const char* topic)
+{
+    static const char* directory = getenv("WEBKIT_TRACE_DIR");
+    if (!directory || !*directory)
+        return nullptr;
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/%s.txt", directory, topic);
+    return fopen(path, "a");
+}
+#endif
+
 #include "WebView.h"
 
 #include "APIPageConfiguration.h"
@@ -496,7 +513,17 @@ static void drawPageBackground(HDC dc, const WebPageProxy* page, const IntRect& 
 
 void WebView::paint(HDC hdc, const IntRect& dirtyRect)
 {
+    if (FILE* file = diagnosticTraceFile("nav59")) {
+        fprintf(file, "uiPaint hwnd=%p dirty=%d,%d %dx%d\n", static_cast<void*>(m_window), dirtyRect.x(), dirtyRect.y(), dirtyRect.width(), dirtyRect.height());
+        fclose(file);
+    }
     if (dirtyRect.isEmpty())
+        return;
+    // carnelian issues.md row 59: while the gpu presents the page (accelerated compositing) the
+    // view must not gdi-paint. with a bitblt-model swap chain the draws are visible, and the
+    // backing store is discarded in that mode, so a paint would blit an empty surface over the
+    // presented frames. BeginPaint/EndPaint still run in onPaintEvent, so the region validates.
+    if (m_page->drawingArea() && m_page->drawingArea()->presentsViaGPU())
         return;
     m_page->endPrinting();
     if (m_page->drawingArea()) {
@@ -527,7 +554,13 @@ void WebView::paint(HDC hdc, const IntRect& dirtyRect)
             SkPixmap pixmap;
             if (surface->peekPixels(&pixmap)) {
                 auto bitmapInfo = WebCore::BitmapInfo::createBottomUp({ pixmap.width(), pixmap.height() });
-                SetDIBitsToDevice(hdc, scaledRect.x(), scaledRect.y(), pixmap.width(), pixmap.height(), 0, 0, 0, pixmap.height(), pixmap.addr(), &bitmapInfo, DIB_RGB_COLORS);
+                int blitLines = SetDIBitsToDevice(hdc, scaledRect.x(), scaledRect.y(), pixmap.width(), pixmap.height(), 0, 0, 0, pixmap.height(), pixmap.addr(), &bitmapInfo, DIB_RGB_COLORS);
+                if (FILE* file = diagnosticTraceFile("nav59")) {
+                    fprintf(file, "uiPaint blit lines=%d err=%lu at=%d,%d %dx%d\n", blitLines, GetLastError(), scaledRect.x(), scaledRect.y(), pixmap.width(), pixmap.height());
+                    fclose(file);
+                }
+            } else {
+                if (FILE* file = diagnosticTraceFile("nav59")) { fprintf(file, "uiPaint blit NO-PIXELS\n"); fclose(file); }
             }
 #endif
     
@@ -551,6 +584,12 @@ LRESULT WebView::onPaintEvent(HWND hWnd, UINT message, WPARAM, LPARAM, bool& han
 
     PAINTSTRUCT paintStruct;
     HDC hdc = ::BeginPaint(m_window, &paintStruct);
+    if (FILE* file = diagnosticTraceFile("nav59")) {
+        fprintf(file, "uiPaintEvent hwnd=%p rc=%ld,%ld %ldx%ld\n", static_cast<void*>(m_window),
+            paintStruct.rcPaint.left, paintStruct.rcPaint.top,
+            paintStruct.rcPaint.right - paintStruct.rcPaint.left, paintStruct.rcPaint.bottom - paintStruct.rcPaint.top);
+        fclose(file);
+    }
     if (!m_page) {
         // a window on its way out can still be asked to paint: there is no page to paint, and painting anyway
         // dereferenced a null page proxy
@@ -899,6 +938,10 @@ void WebView::setScrollOffsetOnNextResize(const IntSize& scrollOffset)
 void WebView::setViewNeedsDisplay(const WebCore::Region& region)
 {
     auto rect = region.bounds();
+    if (FILE* file = diagnosticTraceFile("nav59")) {
+        fprintf(file, "uiInvalidate hwnd=%p rect=%d,%d %dx%d\n", static_cast<void*>(m_window), rect.x(), rect.y(), rect.width(), rect.height());
+        fclose(file);
+    }
     rect.scale(m_page->intrinsicDeviceScaleFactor());
     const RECT viewRect(rect);
     ::InvalidateRect(m_window, &viewRect, true);

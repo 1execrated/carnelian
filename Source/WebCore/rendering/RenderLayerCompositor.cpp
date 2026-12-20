@@ -24,6 +24,23 @@
  */
 
 #include "config.h"
+#include <cstdio>
+#include <cstdlib>
+
+// opt-in diagnostic trace helper, same guarded definition as the other patched files.
+#ifndef WEBKIT_DIAGNOSTIC_TRACE_FILE
+#define WEBKIT_DIAGNOSTIC_TRACE_FILE
+inline FILE* diagnosticTraceFile(const char* topic)
+{
+    static const char* directory = getenv("WEBKIT_TRACE_DIR");
+    if (!directory || !*directory)
+        return nullptr;
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/%s.txt", directory, topic);
+    return fopen(path, "a");
+}
+#endif
+
 #include "RenderLayerCompositor.h"
 
 #include "AsyncScrollingCoordinator.h"
@@ -5425,6 +5442,10 @@ void RenderLayerCompositor::destroyRootLayer()
 
 void RenderLayerCompositor::attachRootLayer(RootLayerAttachment attachment)
 {
+    if (FILE* file = diagnosticTraceFile("nav59")) {
+        fprintf(file, "rlcAttach att=%d hasRoot=%d\n", static_cast<int>(attachment), m_rootContentsLayer ? 1 : 0);
+        fclose(file);
+    }
     if (!m_rootContentsLayer)
         return;
 
@@ -5461,6 +5482,10 @@ void RenderLayerCompositor::attachRootLayer(RootLayerAttachment attachment)
 
 void RenderLayerCompositor::detachRootLayer()
 {
+    if (FILE* file = diagnosticTraceFile("nav59")) {
+        fprintf(file, "rlcDetach hasRoot=%d att=%d\n", m_rootContentsLayer ? 1 : 0, static_cast<int>(m_rootLayerAttachment));
+        fclose(file);
+    }
     if (!m_rootContentsLayer || m_rootLayerAttachment == RootLayerUnattached)
         return;
 

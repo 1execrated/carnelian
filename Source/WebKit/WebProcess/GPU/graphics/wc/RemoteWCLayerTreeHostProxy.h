@@ -49,6 +49,9 @@ public:
     ~RemoteWCLayerTreeHostProxy();
 
     void update(WCUpdateInfo&&, CompletionHandler<void(std::optional<WebKit::UpdateInfo>)>&&);
+    // issues.md row 59: suspend/resume the gpu scene without destroying it. only sends when the
+    // host has actually been created (the first update creates it lazily).
+    void setSuspended(bool suspended);
 
     WTF_ABSTRACT_THREAD_SAFE_REF_COUNTED_AND_CAN_MAKE_WEAK_PTR_IMPL;
 

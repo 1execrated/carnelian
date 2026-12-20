@@ -88,6 +88,12 @@ public:
     virtual void windowScreenDidChange(WebCore::PlatformDisplayID) { }
     virtual std::optional<WebCore::FramesPerSecond> displayNominalFramesPerSecond() { return std::nullopt; }
 
+    // carnelian issues.md row 59: whether the page content is currently presented by the gpu
+    // (accelerated compositing) instead of by gdi painting into the view window. while true the
+    // view must not gdi-paint at all: with a bitblt-model swap chain gdi draws are visible and
+    // would paint an empty backing store over the presented frames.
+    virtual bool presentsViaGPU() const { return false; }
+
     // FIXME: These should be pure virtual.
     virtual void setBackingStoreIsDiscardable(bool) { }
 

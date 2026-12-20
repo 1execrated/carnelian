@@ -793,6 +793,28 @@ static gboolean webKitWebSrcQuery(GstBaseSrc* baseSrc, GstQuery* query)
         result = TRUE;
     }
 
+    if (!result && GST_QUERY_TYPE(query) == GST_QUERY_CONVERT) {
+        // carnelian row 30 (2026.12.20): basesrc answers a TIME-format seek by converting the seek
+        // segment to bytes through a convert query on this pad, and the basesrc default query
+        // returns FALSE for convert - so every time-format seek that reached this source died with
+        // "undefined format given, seek aborted". That is what wedged loop restart on fragmented
+        // mp4: qtdemux in push mode refuses to seek fragmented files itself ("ignoring seek in push
+        // mode in current state", its do_push_seek fallback requires !fragmented) and forwards the
+        // seek upstream, where it failed here. Answer the exact mappings this source can honor:
+        // position zero is byte zero in both directions, because a progressive single resource
+        // starts at byte 0. Anything else keeps returning FALSE rather than guessing a byte offset
+        // from an unknown bitrate - arbitrary-time seeks on fragmented progressive content remain
+        // unsupported, exactly as before.
+        GstFormat srcFormat, destFormat;
+        gint64 srcValue, destValue;
+        gst_query_parse_convert(query, &srcFormat, &srcValue, &destFormat, &destValue);
+        if (srcValue == 0 && ((srcFormat == GST_FORMAT_TIME && destFormat == GST_FORMAT_BYTES)
+                || (srcFormat == GST_FORMAT_BYTES && destFormat == GST_FORMAT_TIME))) {
+            gst_query_set_convert(query, srcFormat, srcValue, destFormat, 0);
+            result = TRUE;
+        }
+    }
+
     if (!result)
         result = GST_BASE_SRC_CLASS(webkit_web_src_parent_class)->query(baseSrc, query);
 

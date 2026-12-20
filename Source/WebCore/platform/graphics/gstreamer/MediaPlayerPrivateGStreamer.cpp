@@ -1476,9 +1476,47 @@ bool MediaPlayerPrivateGStreamer::prepareSeek(const SeekTarget& target)
     m_isSeeking = true;
     m_seekTarget = target;
 
-    if (getStateResult == GST_STATE_CHANGE_ASYNC || state < GST_STATE_PAUSED || m_isEndReached) {
+    // carnelian row 30 (2026.12.20): a resource that produced the instant-EOS anomaly (see the EOS
+    // message handler) cannot re-sync from byte 0 after a source-performed seek, so its seeks to zero
+    // reopen the resource instead of seeking: reset the pipeline to READY and re-preroll from the
+    // start, which replays the first-playthrough mechanics that always work. The reopen lands exactly
+    // on the target (zero), so the seek completes when the preroll does (didPreroll -> finishSeek); no
+    // pending commit is needed. Playback resumes through the queued PLAYING below (skipped while the
+    // user has the player paused), with the bounded stall repair as backstop.
+    if (m_loopRestartNeedsReopen && target.time == MediaTime::zeroTime()) {
+        seekLog("prepareSeek reopen restart target=%.3f looping=%d\n", target.time.toDouble(), player->isLooping() ? 1 : 0);
+        m_isSeekPending = false;
+        m_shouldResetPipeline = true;
+        m_isEndReached = false;
+        if (changePipelineState(GST_STATE_READY) == ChangePipelineStateResult::Failed) {
+            loadingFailed(MediaPlayer::NetworkState::Empty);
+            return false;
+        }
+        if (changePipelineState(GST_STATE_PAUSED) == ChangePipelineStateResult::Failed) {
+            loadingFailed(MediaPlayer::NetworkState::Empty);
+            return false;
+        }
+        // Queue PLAYING behind the re-preroll so playback resumes as soon as the reopen prerolls,
+        // instead of waiting for a buffering-complete notification or the bounded stall repair.
+        if (!m_isPaused)
+            changePipelineState(GST_STATE_PLAYING);
+        return true;
+    }
+
+    // carnelian row 30 (2026.12.20): a looping player must not reset the pipeline for its loop-restart
+    // seek. The reset parks the pipeline in PAUSED, where data is consumed without clock sync; a small
+    // resource free-runs to EOS within milliseconds, didEnd() re-arms m_isEndReached (playbackPosition()
+    // returns duration while that flag is set, and the spurious-EOS filter in the EOS message handler
+    // only applies to non-looping players), the element's loop block sees position >= duration and
+    // seeks again - an endless seek/EOS cycle (measured on a 6 s clip: 847 EOS messages and a seek
+    // every 16-90 ms, playback never advancing past the first frame). Now that WebKitWebSrc answers
+    // the time-0 <-> byte-0 convert query, the direct flush seek at EOS in PLAYING succeeds and
+    // playback continues under clock sync - the path fragmented mp4 already takes whenever the
+    // m_isEndReached race clears the flag. Non-looping and seamless-seeking behaviour is unchanged.
+    bool endReachedNeedsReset = m_isEndReached && (!player->isLooping() || isSeamlessSeekingEnabled());
+    if (getStateResult == GST_STATE_CHANGE_ASYNC || state < GST_STATE_PAUSED || endReachedNeedsReset) {
         m_isSeekPending = true;
-        if (m_isEndReached && (!player->isLooping() || !isSeamlessSeekingEnabled())) {
+        if (m_isEndReached && !player->isLooping()) {
             GST_DEBUG_OBJECT(pipeline(), "[Seek] reset pipeline");
             seekLog("prepareSeek resetPipeline looping=%d seamless=%d endReached=%d state=%d\n",
                 player->isLooping() ? 1 : 0, isSeamlessSeekingEnabled() ? 1 : 0, m_isEndReached ? 1 : 0,
@@ -3101,6 +3139,47 @@ void MediaPlayerPrivateGStreamer::handleMessage(GstMessage* message)
         }
 
         MediaTime playbackPosition = GST_CLOCK_TIME_IS_VALID(gstreamerPosition)? MediaTime(gstreamerPosition, GST_SECOND) : MediaTime::zeroTime();
+        // carnelian row 30 (2026.12.20): instant-EOS anomaly guard. WebKitWebSrc now answers the
+        // time-0 -> byte-0 convert query, so a seek to zero can be performed by the source itself; a
+        // demuxer that cannot re-sync from byte 0 (qtdemux in push mode on a moov-at-end resource that
+        // already reached EOS) answers the re-pushed data with GST_FLOW_EOS within milliseconds. For a
+        // looping player that EOS re-armed m_isEndReached (playbackPosition() returns duration while
+        // the flag is set) and the element's loop block re-seeked forever - measured on a 6 s clip: 380
+        // seeks and 398 didEnd, playback never advancing past the first frame; for a non-looping player
+        // it produced a false 'ended' or a hung seek. An EOS that arrives while the position is still
+        // near the start of a finite resource cannot be a legitimate end: remember that this resource
+        // needs reopen-based restarts and reset the pipeline (the reopen replays the first-playthrough
+        // mechanics, which always work), bounded to one reset every two seconds so a genuinely broken
+        // resource cannot spin the pipeline. Runs before the spurious-EOS filter below so the anomaly
+        // shape is handled here for every player.
+        if (player && m_playbackRate >= 0 && GST_CLOCK_TIME_IS_VALID(gstreamerPosition)
+            && duration.isValid() && duration.isFinite() && duration > MediaTime::createWithDouble(1.0)
+            && playbackPosition < MediaTime::createWithDouble(0.5)) {
+            m_loopRestartNeedsReopen = true;
+            MonotonicTime now = MonotonicTime::now();
+            if (!m_loopAnomalyLastReset || now - m_loopAnomalyLastReset > 2_s) {
+                m_loopAnomalyLastReset = now;
+                GST_DEBUG_OBJECT(pipeline(), "EOS at position %s near the start of a %s resource; resetting the pipeline instead of ending",
+                    playbackPosition.toString().utf8(), duration.toString().utf8());
+                seekLog("eos anomaly position=%.3f duration=%.3f looping=%d -> pipeline reset, reopen restarts armed\n",
+                    playbackPosition.toDouble(), duration.toDouble(), player->isLooping() ? 1 : 0);
+                m_shouldResetPipeline = true;
+                m_isEndReached = false;
+                if (m_isSeeking) {
+                    m_isSeeking = false;
+                    m_isSeekPending = false;
+                    if (auto seekPromise = std::exchange(m_seekPromise, std::nullopt))
+                        seekPromise->resolve(m_seekTarget.time);
+                }
+                changePipelineState(GST_STATE_READY);
+                changePipelineState(GST_STATE_PAUSED);
+                // Queue PLAYING behind the re-preroll so the reset resource resumes on its own, unless
+                // the user has the player paused.
+                if (!m_isPaused)
+                    changePipelineState(GST_STATE_PLAYING);
+                break;
+            }
+        }
         if (!player->isLooping() && !eosFlagIsSetInSink && duration.isValid()
             && ((m_playbackRate >= 0 && playbackPosition < duration && duration.isFinite())
             || (m_playbackRate < 0 && playbackPosition > MediaTime::zeroTime()))) {

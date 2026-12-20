@@ -506,6 +506,13 @@ protected:
     MonotonicTime m_wcLastLoopRecovery;
 #endif
 
+    // row 30 (2026.12.20): a resource whose demuxer cannot re-sync from byte 0 after a source-performed
+    // seek (qtdemux in push mode on moov-at-end content) answers the re-pushed data with an instant EOS;
+    // the EOS handler detects that anomaly, sets m_loopRestartNeedsReopen so loop restarts reopen the
+    // resource instead of seeking, and m_loopAnomalyLastReset bounds the anomaly resets to one per 2 s.
+    bool m_loopRestartNeedsReopen { false };
+    MonotonicTime m_loopAnomalyLastReset;
+
     mutable IntSize m_videoSizeFromCaps;
     mutable FloatSize m_videoSize;
     bool m_isUsingFallbackVideoSink { false };

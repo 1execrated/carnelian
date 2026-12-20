@@ -2738,6 +2738,7 @@ private:
 
     void changeSelectedIndex(int32_t index);
     void setCanStartMediaTimerFired();
+    void mainThreadHeartbeatTimerFired();
 
     static bool platformCanHandleRequest(const WebCore::ResourceRequest&);
 
@@ -3084,6 +3085,8 @@ private:
 #endif
 
     RunLoop::Timer m_setCanStartMediaTimer;
+    RunLoop::Timer m_mainThreadHeartbeatTimer;
+    uint64_t m_mainThreadHeartbeatSeq { 0 };
     bool m_mayStartMediaWhenInWindow { false };
 
     HashMap<WebUndoStepID, Ref<WebUndoStep>> m_undoStepMap;

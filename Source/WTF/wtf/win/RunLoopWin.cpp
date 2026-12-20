@@ -39,6 +39,11 @@ namespace WTF {
 static const UINT PerformWorkMessage = WM_USER + 1;
 static const UINT SetTimerMessage = WM_USER + 2;
 static const UINT FireTimerMessage = WM_USER + 3;
+// carnelian 2026.12.20: id of the win32 pump timer that makes RunLoop::Timer fire under hosts that
+// pump a plain GetMessage loop (the carnelian shell) and never enter RunLoop::run()/cycle() - without
+// it fireTimers() was never reached and NO ui-process timer ever fired (this silently killed WebKit's
+// native unresponsive-renderer detection, ResponsivenessTimer). arbitrary id, only matched in wndProc.
+static const UINT_PTR kTimerPumpMessageId = 0x5752;
 static const LPCWSTR kRunLoopMessageWindowClassName = L"RunLoopMessageWindow";
 
 #if USE(GSTREAMER)
@@ -126,8 +131,32 @@ LRESULT RunLoop::wndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
     case PerformWorkMessage:
         performWork();
         return 0;
-    case SetTimerMessage:
+    case SetTimerMessage: {
+        // carnelian 2026.12.20: was a no-op wake hint for RunLoop::run(); now also (re)arms the win32
+        // pump timer from the current timer queue. This runs on the run loop's own thread (the message
+        // is posted to m_runLoopMessageWindow), so SetTimer's owned-by-the-calling-thread rule holds
+        // even when the timer was started from another thread. Any message loop dispatches WM_TIMER.
+        Locker locker { m_loopLock };
+        if (m_timers.isEmpty()) {
+            ::KillTimer(hWnd, kTimerPumpMessageId);
+        } else {
+            auto now = MonotonicTime::now();
+            auto ms = std::max<Seconds>(m_timers.last()->m_nextFireDate - now, 0_s).millisecondsAs<UINT>();
+            // SetTimer clamps to USER_TIMER_MINIMUM and ignores 0; 1 ms keeps startOneShot(0) timely.
+            ::SetTimer(hWnd, kTimerPumpMessageId, ms ? ms : 1, nullptr);
+        }
         return 0;
+    }
+    case WM_TIMER:
+        if (wParam == kTimerPumpMessageId) {
+            // carnelian 2026.12.20: the pump fired - run the timer queue, then re-arm through the
+            // SetTimerMessage path (fireTimers() only moves due timers; repeating ones re-register
+            // themselves later in timerFired(), which also posts SetTimerMessage).
+            fireTimers();
+            ::PostMessage(hWnd, SetTimerMessage, 0, 0);
+            return 0;
+        }
+        break;
     case FireTimerMessage:
         RunLoop::TimerBase* timer = nullptr;
         {
@@ -439,6 +468,8 @@ void RunLoop::TimerBase::timerFired()
             m_runLoop->m_timers.appendAndBubble(this, [&] (TimerBase* otherTimer) -> bool {
                 return m_nextFireDate > otherTimer->m_nextFireDate;
             });
+            // carnelian 2026.12.20: re-arm the win32 pump so the next repeat is not slept through.
+            ::PostMessage(m_runLoop->m_runLoopMessageWindow, SetTimerMessage, 0, 0);
         }
     }
 
@@ -473,9 +504,10 @@ void RunLoop::TimerBase::start(Seconds interval, bool repeat)
     m_runLoop->m_timers.appendAndBubble(this, [&] (TimerBase* otherTimer) -> bool {
         return m_nextFireDate > otherTimer->m_nextFireDate;
     });
-    // If this is the first timer now, we need to cycle the run loop so we don't sleep through it
-    if (m_runLoop->m_timers.last() == this)
-        ::PostMessage(m_runLoop->m_runLoopMessageWindow, SetTimerMessage, std::bit_cast<uintptr_t>(this), interval.millisecondsAs<UINT>());
+    // carnelian 2026.12.20: always post, not only when this timer became the new earliest - the win32
+    // pump re-arms from the whole queue on the run loop's thread (a cross-thread start cannot call
+    // SetTimer itself), and a re-start that moves the earliest deadline earlier must re-arm too.
+    ::PostMessage(m_runLoop->m_runLoopMessageWindow, SetTimerMessage, std::bit_cast<uintptr_t>(this), interval.millisecondsAs<UINT>());
 }
 
 void RunLoop::TimerBase::stop()
@@ -499,6 +531,8 @@ void RunLoop::TimerBase::stop()
     m_runLoop->m_timersToFire.removeAllMatching([&] (TimerBase* t) -> bool {
         return this == t;
     });
+    // carnelian 2026.12.20: re-arm (or kill, when the queue drained) the win32 pump for what remains.
+    ::PostMessage(m_runLoop->m_runLoopMessageWindow, SetTimerMessage, 0, 0);
 }
 
 bool RunLoop::TimerBase::isActiveWithLock() const

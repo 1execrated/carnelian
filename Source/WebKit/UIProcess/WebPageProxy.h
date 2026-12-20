@@ -3371,6 +3371,8 @@ private:
     void didExplicitOpenForFrame(IPC::Connection&, WebCore::FrameIdentifier, URL&&, String&& mimeType);
 
     void didReceiveTitleForFrame(IPC::Connection&, WebCore::FrameIdentifier, String&&, const UserData&);
+    void mainThreadHeartbeat(IPC::Connection&, uint64_t);
+    void mainThreadWatchdogTimerFired();
     NODELETE void didFirstLayoutForFrame(WebCore::FrameIdentifier, const UserData&);
     void didFirstVisuallyNonEmptyLayoutForFrame(IPC::Connection&, WebCore::FrameIdentifier, const UserData&, WallTime);
     NODELETE void mainFramePluginHandlesPageScaleGestureDidChange(bool, double minScale, double maxScale);
@@ -4092,6 +4094,10 @@ private:
     std::unique_ptr<WebPageLoadTiming> m_pageLoadTimingPendingCommit;
     HashSet<WebCore::FrameIdentifier> m_framesWithSubresourceLoadingForPageLoadTiming;
     RunLoop::Timer m_generatePageLoadTimingTimer;
+    RunLoop::Timer m_mainThreadWatchdogTimer;
+    double m_lastMainThreadHeartbeatSeconds { 0 };
+    uint64_t m_lastMainThreadHeartbeatSeq { 0 };
+    bool m_mainThreadWatchdogInGap { false };
 
     HashMap<WebCore::FrameIdentifier, HashSet<WebCore::UserGestureTokenIdentifier>> m_outstandingForcedUserActivations;
 

@@ -974,6 +974,7 @@ WebPageProxy::WebPageProxy(PageClient& pageClient, WebProcessProxy& process, Ref
 #endif
     , m_navigationState(makeUniqueRefWithoutRefCountedCheck<WebNavigationState>(*this))
     , m_generatePageLoadTimingTimer(RunLoop::mainSingleton(), "WebPageProxy::GeneratePageLoadTimingTimer"_s, this, &WebPageProxy::didEndNetworkRequestsForPageLoadTimingTimerFired)
+    , m_mainThreadWatchdogTimer(RunLoop::mainSingleton(), "WebPageProxy::MainThreadWatchdogTimer"_s, this, &WebPageProxy::mainThreadWatchdogTimerFired)
     , m_sessionHistoryTraversalQueue(makeUniqueRefWithoutRefCountedCheck<SessionHistoryTraversalQueue>(*this))
 #if PLATFORM(COCOA)
     , m_textIndicatorFadeTimer(RunLoop::mainSingleton(), "WebPageProxy::TextIndicatorFadeTimer"_s, this, &WebPageProxy::startTextIndicatorFadeOut)
@@ -11352,6 +11353,88 @@ void WebPageProxy::isNoLongerAssociatedWithRemotePage(RemotePageProxy&)
 bool WebPageProxy::hasAllowedToRunInTheBackgroundActivity() const
 {
     return internals().pageAllowedToRunInTheBackgroundActivityDueToTitleChanges || internals().pageAllowedToRunInTheBackgroundActivityDueToNotifications;
+}
+
+// carnelian main-thread watchdog, 2026.12.20 (row 60): the web process sends MainThreadHeartbeat every 2 s
+// from its main run loop (opt-in: WEBKIT_MAINTHREAD_WATCHDOG=1, log file via WEBKIT_TRACE_DIR). if heartbeats
+// stop, the renderer main thread ran no task - the row 60 freeze class (main thread trapped inside
+// NtUserMsgWaitForMultipleObjectsEx). the ui-side timer logs gap start/continuation and recovery with url.
+static bool mainThreadWatchdogArmed()
+{
+    const char* armed = getenv("WEBKIT_MAINTHREAD_WATCHDOG");
+    return armed && *armed == '1';
+}
+
+static FILE* mainThreadWatchdogTraceFile()
+{
+    static const char* directory = getenv("WEBKIT_TRACE_DIR");
+    if (!directory || !*directory)
+        return nullptr;
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/mainthread-watchdog.txt", directory);
+    return fopen(path, "a");
+}
+
+// diagnostics go to a separate file so mainthread-watchdog.txt stays gap-events-only.
+static FILE* mainThreadWatchdogDiagFile()
+{
+    static const char* directory = getenv("WEBKIT_TRACE_DIR");
+    if (!directory || !*directory)
+        return nullptr;
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/mainthread-watchdog-diag.txt", directory);
+    return fopen(path, "a");
+}
+
+void WebPageProxy::mainThreadHeartbeat(IPC::Connection&, uint64_t seq)
+{
+    if (!mainThreadWatchdogArmed())
+        return;
+    if (seq <= 3) {
+        if (FILE* file = mainThreadWatchdogDiagFile()) {
+            fprintf(file, "wd-ui: hb recv seq=%llu\n", (unsigned long long)seq);
+            fclose(file);
+        }
+    }
+    const double nowSeconds = MonotonicTime::now().secondsSinceEpoch().seconds();
+    const double gapSeconds = m_lastMainThreadHeartbeatSeq ? nowSeconds - m_lastMainThreadHeartbeatSeconds : 0;
+    m_lastMainThreadHeartbeatSeconds = nowSeconds;
+    m_lastMainThreadHeartbeatSeq = seq;
+    if (m_mainThreadWatchdogInGap) {
+        m_mainThreadWatchdogInGap = false;
+        if (FILE* file = mainThreadWatchdogTraceFile()) {
+            fprintf(file, "wd: RECOVERED after %.1fs gap seq=%llu url=%s\n", gapSeconds, (unsigned long long)seq, pageLoadState().url().string().utf8().data());
+            fclose(file);
+        }
+    }
+    if (!m_mainThreadWatchdogTimer.isActive()) {
+        m_mainThreadWatchdogTimer.startRepeating(5_s);
+        if (FILE* file = mainThreadWatchdogDiagFile()) {
+            fprintf(file, "wd-ui: watchdog timer started firstSeq=%llu\n", (unsigned long long)seq);
+            fclose(file);
+        }
+    }
+}
+
+void WebPageProxy::mainThreadWatchdogTimerFired()
+{
+    if (!mainThreadWatchdogArmed() || !m_lastMainThreadHeartbeatSeq)
+        return;
+    const double elapsed = MonotonicTime::now().secondsSinceEpoch().seconds() - m_lastMainThreadHeartbeatSeconds;
+    static unsigned tickCount = 0;
+    if (++tickCount <= 6) {
+        if (FILE* file = mainThreadWatchdogDiagFile()) {
+            fprintf(file, "wd-ui: timer tick #%u elapsed=%.1f lastSeq=%llu\n", tickCount, elapsed, (unsigned long long)m_lastMainThreadHeartbeatSeq);
+            fclose(file);
+        }
+    }
+    if (elapsed < 10)
+        return;
+    if (FILE* file = mainThreadWatchdogTraceFile()) {
+        fprintf(file, "wd: %s no main-thread heartbeat for %.1fs lastSeq=%llu url=%s\n", m_mainThreadWatchdogInGap ? "GAP-CONTINUED" : "GAP-START", elapsed, (unsigned long long)m_lastMainThreadHeartbeatSeq, pageLoadState().url().string().utf8().data());
+        fclose(file);
+    }
+    m_mainThreadWatchdogInGap = true;
 }
 
 void WebPageProxy::didReceiveTitleForFrame(IPC::Connection& connection, FrameIdentifier frameID, String&& title, const UserData& userData)

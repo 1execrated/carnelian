@@ -28,6 +28,8 @@
 #include "config.h"
 #include "WebPage.h"
 
+#include <cstdlib>
+
 #include "APIArray.h"
 #include "APIGeometry.h"
 #include "APIInjectedBundleEditorClient.h"
@@ -647,6 +649,20 @@ static RefPtr<Frame> frameFromIdentifier(std::optional<FrameIdentifier> identifi
     return webFrame->coreFrame();
 }
 
+// carnelian main-thread watchdog diagnostics (row 60), 2026.12.20: TU-local trace helper, same
+// pattern as the ui-side JSTitleDiagTrace. writes <WEBKIT_TRACE_DIR>/<topic>.txt.
+struct MainThreadWatchdogWebTrace {
+    static FILE* file(const char* topic)
+    {
+        static const char* directory = getenv("WEBKIT_TRACE_DIR");
+        if (!directory || !*directory)
+            return nullptr;
+        char path[1024];
+        snprintf(path, sizeof(path), "%s/%s.txt", directory, topic);
+        return fopen(path, "a");
+    }
+};
+
 WebPage::WebPage(PageIdentifier pageID, WebPageCreationParameters&& parameters)
     : m_internals(makeUniqueRef<Internals>())
     , m_identifier(pageID)
@@ -678,6 +694,7 @@ WebPage::WebPage(PageIdentifier pageID, WebPageCreationParameters&& parameters)
     , m_nativeWindowHandle(parameters.nativeWindowHandle)
 #endif
     , m_setCanStartMediaTimer(RunLoop::mainSingleton(), "WebPage::SetCanStartMediaTimer"_s, this, &WebPage::setCanStartMediaTimerFired)
+    , m_mainThreadHeartbeatTimer(RunLoop::mainSingleton(), "WebPage::MainThreadHeartbeatTimer"_s, this, &WebPage::mainThreadHeartbeatTimerFired)
 #if ENABLE(CONTEXT_MENUS)
     , m_contextMenuClient(makeUnique<API::InjectedBundle::PageContextMenuClient>())
 #endif
@@ -770,6 +787,21 @@ WebPage::WebPage(PageIdentifier pageID, WebPageCreationParameters&& parameters)
     , m_allowsImmersiveEnvironments(parameters.allowsImmersiveEnvironments)
 #endif
 {
+    // carnelian main-thread watchdog, 2026.12.20 (row 60): opt-in 2 s heartbeat to the ui process so it can
+    // detect a renderer main thread that runs no task - env is inherited from the ui process.
+    if (const char* armed = getenv("WEBKIT_MAINTHREAD_WATCHDOG"); armed && *armed == '1') {
+        m_mainThreadHeartbeatTimer.startRepeating(2_s);
+        if (FILE* file = MainThreadWatchdogWebTrace::file("mainthread-watchdog-web")) {
+            fprintf(file, "wd-web: ctor armed=1 heartbeat timer started page=%llu\n", (unsigned long long)pageID.toUInt64());
+            fclose(file);
+        }
+    } else {
+        if (FILE* file = MainThreadWatchdogWebTrace::file("mainthread-watchdog-web")) {
+            fprintf(file, "wd-web: ctor NOT armed env=%s page=%llu\n", armed ? armed : "(null)", (unsigned long long)pageID.toUInt64());
+            fclose(file);
+        }
+    }
+
     WEBPAGE_RELEASE_LOG(Loading, "constructor:");
 
 #if PLATFORM(COCOA)
@@ -5082,6 +5114,19 @@ void WebPage::setCanStartMediaTimerFired()
 {
     if (RefPtr page = m_page)
         page->setCanStartMedia(true);
+}
+
+void WebPage::mainThreadHeartbeatTimerFired()
+{
+    // carnelian main-thread watchdog (row 60): runs on the main run loop every 2 s when armed.
+    uint64_t seq = ++m_mainThreadHeartbeatSeq;
+    if (seq <= 3 || !(seq % 30)) {
+        if (FILE* file = MainThreadWatchdogWebTrace::file("mainthread-watchdog-web")) {
+            fprintf(file, "wd-web: hb seq=%llu sent\n", (unsigned long long)seq);
+            fclose(file);
+        }
+    }
+    send(Messages::WebPageProxy::MainThreadHeartbeat(seq));
 }
 
 void WebPage::updateIsInWindow(bool isInitialState)

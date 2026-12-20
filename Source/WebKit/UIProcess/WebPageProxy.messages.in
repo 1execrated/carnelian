@@ -707,4 +707,5 @@ messages -> WebPageProxy {
     DidCacheBackForwardItem(WebCore::BackForwardItemIdentifier itemID) -> (bool success)
     DidEvictBackForwardItem(WebCore::BackForwardItemIdentifier itemID)
     DidTakeBackForwardItemForRestoration(WebCore::BackForwardItemIdentifier itemID)
+    MainThreadHeartbeat(uint64_t seq)
 }

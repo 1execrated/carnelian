@@ -26,6 +26,22 @@
  */
 
 #include "config.h"
+#include <cstdio>
+#include <cstdlib>
+
+// opt-in diagnostic trace helper, same guarded definition as the other patched files.
+#ifndef WEBKIT_DIAGNOSTIC_TRACE_FILE
+#define WEBKIT_DIAGNOSTIC_TRACE_FILE
+inline FILE* diagnosticTraceFile(const char* topic)
+{
+    static const char* directory = getenv("WEBKIT_TRACE_DIR");
+    if (!directory || !*directory)
+        return nullptr;
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/%s.txt", directory, topic);
+    return fopen(path, "a");
+}
+#endif
 #include "Document.h"
 
 #include "AXIsolatedTree.h"
@@ -725,6 +741,10 @@ Document::Document(LocalFrame* frame, const Settings& settings, const URL& url, 
     , m_frameIdentifier(frame ? std::optional(frame->frameID()) : std::nullopt)
     , m_syncData(DocumentSyncData::create())
 {
+    if (FILE* file = diagnosticTraceFile("media-life")) {
+        fprintf(file, "document ctor this=%p url=%s\n", static_cast<void*>(this), url.string().utf8().data());
+        fclose(file);
+    }
     setEventTargetFlag(EventTargetFlag::IsConnected);
     addToDocumentsMap();
 
@@ -826,6 +846,10 @@ Ref<Document> Document::createNonRenderedPlaceholder(LocalFrame& frame, const UR
 
 Document::~Document()
 {
+    if (FILE* file = diagnosticTraceFile("media-life")) {
+        fprintf(file, "document dtor this=%p url=%s\n", static_cast<void*>(this), m_creationURL.string().utf8().data());
+        fclose(file);
+    }
     ASSERT(activeDOMObjectsAreStopped());
 
     // RejectedPromiseTracker holds a CheckedRef to us, so it must be destroyed while the CheckedPtr counter is still alive.

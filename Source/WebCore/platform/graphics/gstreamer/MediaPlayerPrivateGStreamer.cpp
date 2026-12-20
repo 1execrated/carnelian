@@ -874,15 +874,27 @@ MediaPlayerPrivateGStreamer::MediaPlayerPrivateGStreamer(MediaPlayer& player)
 
     ensureGStreamerInitialized();
     m_audioSink = createAudioSink();
+    if (FILE* file = diagnosticTraceFile("media-life")) {
+        fprintf(file, "mp ctor this=%p\n", static_cast<void*>(this));
+        fclose(file);
+    }
 }
 
 MediaPlayerPrivateGStreamer::~MediaPlayerPrivateGStreamer()
 {
+    if (FILE* file = diagnosticTraceFile("media-life")) {
+        fprintf(file, "mp dtor this=%p\n", static_cast<void*>(this));
+        fclose(file);
+    }
     tearDown(true);
 }
 
 void MediaPlayerPrivateGStreamer::tearDown(bool clearMediaPlayer)
 {
+    if (FILE* file = diagnosticTraceFile("media-life")) {
+        fprintf(file, "mp tearDown this=%p clear=%d\n", static_cast<void*>(this), clearMediaPlayer ? 1 : 0);
+        fclose(file);
+    }
     GST_DEBUG_OBJECT(pipeline(), "Disposing player");
     m_isPlayerShuttingDown.store(true);
 

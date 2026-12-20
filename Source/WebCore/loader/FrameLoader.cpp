@@ -33,6 +33,22 @@
  */
 
 #include "config.h"
+#include <cstdio>
+#include <cstdlib>
+
+// opt-in diagnostic trace helper, same guarded definition as the other patched files.
+#ifndef WEBKIT_DIAGNOSTIC_TRACE_FILE
+#define WEBKIT_DIAGNOSTIC_TRACE_FILE
+inline FILE* diagnosticTraceFile(const char* topic)
+{
+    static const char* directory = getenv("WEBKIT_TRACE_DIR");
+    if (!directory || !*directory)
+        return nullptr;
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/%s.txt", directory, topic);
+    return fopen(path, "a");
+}
+#endif
 #include "FrameLoader.h"
 
 #include "AXObjectCache.h"
@@ -2582,6 +2598,11 @@ bool FrameLoader::frameHasLoaded() const
 
 void FrameLoader::setDocumentLoader(RefPtr<DocumentLoader>&& loader)
 {
+    if (FILE* file = diagnosticTraceFile("media-life")) {
+        fprintf(file, "setdocloader frameloader=%p old=%p new=%p\n", static_cast<void*>(this),
+            static_cast<void*>(m_documentLoader.get()), static_cast<void*>(loader.get()));
+        fclose(file);
+    }
     if (loader == m_documentLoader)
         return;
 

@@ -25,6 +25,22 @@
  */
 
 #include "config.h"
+#include <cstdio>
+#include <cstdlib>
+
+// opt-in diagnostic trace helper, same guarded definition as the other patched files.
+#ifndef WEBKIT_DIAGNOSTIC_TRACE_FILE
+#define WEBKIT_DIAGNOSTIC_TRACE_FILE
+inline FILE* diagnosticTraceFile(const char* topic)
+{
+    static const char* directory = getenv("WEBKIT_TRACE_DIR");
+    if (!directory || !*directory)
+        return nullptr;
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/%s.txt", directory, topic);
+    return fopen(path, "a");
+}
+#endif
 #include "HTMLMediaElement.h"
 
 #if ENABLE(VIDEO)
@@ -793,6 +809,10 @@ void HTMLMediaElement::initializeMediaSession()
 
 HTMLMediaElement::~HTMLMediaElement()
 {
+    if (FILE* file = diagnosticTraceFile("media-life")) {
+        fprintf(file, "mediaelement dtor this=%p\n", static_cast<void*>(this));
+        fclose(file);
+    }
     HTMLMEDIAELEMENT_RELEASE_LOG(Destructor);
 
     if (m_seekRequest->hasCallback())

@@ -262,6 +262,23 @@ static bool canCachePage(Page& page)
         }
     }
 #endif
+    // carnelian: nothing pauses media when a page enters the back/forward cache on this port (the WPE-only
+    // gate above is the only media check upstream has), so a cached page keeps its pipeline running and
+    // keeps decoding at full rate after the user navigated away - measured: frame pushes continue at
+    // 60/s post-navigation until the entry is pruned. keep pages that are actively playing out of the
+    // cache so navigating away stops the decode; pages whose media is paused still cache and restore.
+    {
+        bool isPlayingMedia = false;
+        page.forEachMediaElement([&](HTMLMediaElement& element) {
+            if (!element.paused())
+                isPlayingMedia = true;
+        });
+        if (isPlayingMedia) {
+            PCLOG("   -Page is playing media"_s);
+            logBackForwardCacheFailureDiagnosticMessage(diagnosticLoggingClient, DiagnosticLoggingKeys::pageContainsMediaEngineKey());
+            isCacheable = false;
+        }
+    }
 #if ENABLE(DEVICE_ORIENTATION) && !PLATFORM(IOS_FAMILY)
     if (DeviceMotionController::isActiveAt(&page)) {
         PCLOG("   -Page is using DeviceMotion"_s);

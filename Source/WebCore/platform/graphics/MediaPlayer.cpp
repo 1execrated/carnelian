@@ -24,6 +24,22 @@
  */
 
 #include "config.h"
+#include <cstdio>
+#include <cstdlib>
+
+// opt-in diagnostic trace helper, same guarded definition as the other patched files.
+#ifndef WEBKIT_DIAGNOSTIC_TRACE_FILE
+#define WEBKIT_DIAGNOSTIC_TRACE_FILE
+inline FILE* diagnosticTraceFile(const char* topic)
+{
+    static const char* directory = getenv("WEBKIT_TRACE_DIR");
+    if (!directory || !*directory)
+        return nullptr;
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/%s.txt", directory, topic);
+    return fopen(path, "a");
+}
+#endif
 #include "MediaPlayer.h"
 
 #include <wtf/text/TextStream.h>
@@ -535,6 +551,10 @@ MediaPlayer::MediaPlayer(MediaPlayerClient& client, MediaPlayerEnums::MediaEngin
 
 MediaPlayer::~MediaPlayer()
 {
+    if (FILE* file = diagnosticTraceFile("media-life")) {
+        fprintf(file, "mediaplayer dtor this=%p\n", static_cast<void*>(this));
+        fclose(file);
+    }
     ASSERT(!m_initializingMediaEngine);
     if (RefPtr privatePtr = m_private)
         privatePtr->mediaPlayerWillBeDestroyed();

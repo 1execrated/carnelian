@@ -27,6 +27,22 @@
 #include <cstdio>
 #include <cstdlib>
 
+// opt-in diagnostic trace helper, same guarded definition as the other patched files.
+#ifndef WEBKIT_DIAGNOSTIC_TRACE_FILE
+#define WEBKIT_DIAGNOSTIC_TRACE_FILE
+inline FILE* diagnosticTraceFile(const char* topic)
+{
+    static const char* directory = getenv("WEBKIT_TRACE_DIR");
+    if (!directory || !*directory)
+        return nullptr;
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/%s.txt", directory, topic);
+    return fopen(path, "a");
+}
+#endif
+#include <cstdio>
+#include <cstdlib>
+
 // Diagnostic traces are opt-in. They used to write to a fixed M:/logs path on every one of these code paths, which
 // is an absolute path a user machine does not have, unbacked file growth, and on the frame and video paths real I/O
 // in the hot loop. Set WEBKIT_TRACE_DIR to a directory to get them; without it nothing is written and nothing is
@@ -468,6 +484,11 @@ WebProcess::~WebProcess()
 
 void WebProcess::initializeProcess(const AuxiliaryProcessInitializationParameters& parameters)
 {
+    if (FILE* file = diagnosticTraceFile("media-life")) {
+        const char* traceDir = getenv("WEBKIT_TRACE_DIR");
+        fprintf(file, "webprocess init pid=%lu tracedir=%s\n", static_cast<unsigned long>(GetCurrentProcessId()), traceDir ? traceDir : "(unset)");
+        fclose(file);
+    }
     m_isLockdownModeEnabled = parameters.extraInitializationData.get<HashTranslatorASCIILiteral>("enable-lockdown-mode"_s) == "1"_s;
     m_isEnhancedSecurityEnabled = parameters.extraInitializationData.get<HashTranslatorASCIILiteral>("enable-enhanced-security"_s) == "1"_s;
 

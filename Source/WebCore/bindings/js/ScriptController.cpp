@@ -21,6 +21,9 @@
 #include "config.h"
 #include "ScriptController.h"
 
+#include <cstdio>
+#include <cstdlib>
+
 #include "BridgeJSC.h"
 #include "CachedScriptFetcher.h"
 #include "CommonVM.h"
@@ -876,9 +879,31 @@ bool ScriptController::canExecuteScripts(ReasonForCallingCanExecuteScripts reaso
     return protect(m_frame->loader().client())->allowScript(m_frame->settings().isScriptEnabled());
 }
 
+// carnelian jsurl trace: opt-in, same guarded helper as the other patched files.
+#ifndef WEBKIT_DIAGNOSTIC_TRACE_FILE
+#define WEBKIT_DIAGNOSTIC_TRACE_FILE
+inline FILE* diagnosticTraceFile(const char* topic)
+{
+    static const char* directory = getenv("WEBKIT_TRACE_DIR");
+    if (!directory || !*directory)
+        return nullptr;
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/%s.txt", directory, topic);
+    return fopen(path, "a");
+}
+#endif
+
 void ScriptController::executeJavaScriptURL(const URL& url, const NavigationAction& action, bool& didReplaceDocument)
 {
     ASSERT(url.protocolIsJavaScript());
+
+    auto jsurlTrace = [](const char* what) {
+        if (FILE* file = diagnosticTraceFile("jsurl")) {
+            fprintf(file, "jsurl: scriptcontroller %s\n", what);
+            fclose(file);
+        }
+    };
+    jsurlTrace("executeJavaScriptURL entered");
 
     // We need to hold onto the Frame here because executing script can
     // destroy the frame.
@@ -886,54 +911,87 @@ void ScriptController::executeJavaScriptURL(const URL& url, const NavigationActi
     RefPtr ownerDocument = m_frame->document();
 
     RefPtr requesterSecurityOrigin = action.requester() ? action.requester()->securityOrigin.ptr() : nullptr;
-    if (requesterSecurityOrigin && !isPlatformObjectSameOrigin(*requesterSecurityOrigin, action.requester()->agentClusterIdentifier, protect(ownerDocument->securityOrigin()), ownerDocument->agentClusterIdentifier()))
+    if (requesterSecurityOrigin && !isPlatformObjectSameOrigin(*requesterSecurityOrigin, action.requester()->agentClusterIdentifier, protect(ownerDocument->securityOrigin()), ownerDocument->agentClusterIdentifier())) {
+        jsurlTrace("EXIT same-origin check failed");
         return;
+    }
+    jsurlTrace("same-origin ok");
 
-    if (!frame->page())
+    if (!frame->page()) {
+        jsurlTrace("EXIT no page");
         return;
+    }
 
     JSDOMGlobalObject* globalObject = jsWindowProxy(mainThreadNormalWorldSingleton()).window();
 
     RefPtr scriptExecutionContext = globalObject->scriptExecutionContext();
-    if (!scriptExecutionContext)
+    if (!scriptExecutionContext) {
+        jsurlTrace("EXIT no scriptExecutionContext");
         return;
+    }
 
     VM& vm = globalObject->vm();
     auto throwScope = DECLARE_THROW_SCOPE(vm);
 
     auto preNavigationCheckHolder = requireTrustedTypesForPreNavigationCheckPasses(*scriptExecutionContext, url.string());
     if (preNavigationCheckHolder.hasException()) {
+        jsurlTrace("EXIT trusted-types exception");
         TRY_CLEAR_EXCEPTION(throwScope, void());
         return;
     }
 
     auto preNavigationCheckURLString = preNavigationCheckHolder.releaseReturnValue();
-    if (preNavigationCheckURLString.isNull())
+    if (preNavigationCheckURLString.isNull()) {
+        jsurlTrace("EXIT trusted-types null url");
         return;
+    }
 
-    if (!protect(ownerDocument->contentSecurityPolicy())->allowJavaScriptURLs(ownerDocument->url().string(), eventHandlerPosition().m_line, preNavigationCheckURLString, nullptr))
+    if (!protect(ownerDocument->contentSecurityPolicy())->allowJavaScriptURLs(ownerDocument->url().string(), eventHandlerPosition().m_line, preNavigationCheckURLString, nullptr)) {
+        jsurlTrace("EXIT owner-document CSP blocked");
         return;
+    }
+    jsurlTrace("owner CSP ok, executing script");
 
     const int javascriptSchemeLength = sizeof("javascript:") - 1;
     String decodedURL = PAL::decodeURLEscapeSequences(preNavigationCheckURLString);
+    if (FILE* file = diagnosticTraceFile("jsurl")) {
+        fprintf(file, "jsurl: script text to execute: '%s'\n", decodedURL.substring(javascriptSchemeLength).utf8().data());
+        fclose(file);
+    }
     // FIXME: This probably needs to figure out if the origin is considered tainted.
     auto result = executeScriptIgnoringException(decodedURL.substring(javascriptSchemeLength), JSC::SourceTaintedOrigin::Untainted);
+    if (FILE* file = diagnosticTraceFile("jsurl")) {
+        fprintf(file, "jsurl: after executeScript: result=%d exception=%d\n", result ? 1 : 0, throwScope.exception() ? 1 : 0);
+        fclose(file);
+    }
     RELEASE_ASSERT(&vm == &jsWindowProxy(mainThreadNormalWorldSingleton()).window()->vm());
 
     // If executing script caused this frame to be removed from the page, we
     // don't want to try to replace its document!
-    if (!frame->page())
+    if (!frame->page()) {
+        jsurlTrace("EXIT frame lost page during script");
         return;
+    }
 
-    if (!result)
+    if (!result) {
+        jsurlTrace("EXIT null result");
         return;
+    }
 
     String scriptResult;
     bool isString = result.getString(globalObject, scriptResult);
+    if (FILE* file = diagnosticTraceFile("jsurl")) {
+        fprintf(file, "jsurl: result isString=%d exception=%d value='%s' doctitle='%s' docurl='%s'\n",
+            isString ? 1 : 0, throwScope.exception() ? 1 : 0, scriptResult.utf8().data(),
+            ownerDocument->title().utf8().data(), ownerDocument->url().string().utf8().data());
+        fclose(file);
+    }
     RETURN_IF_EXCEPTION(throwScope, void());
 
-    if (!isString)
+    if (!isString) {
+        jsurlTrace("EXIT result not a string");
         return;
+    }
 
     // FIXME: We should always replace the document, but doing so
     //        synchronously can cause crashes:

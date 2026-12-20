@@ -1955,6 +1955,11 @@ void FrameLoader::load(FrameLoadRequest&& request, std::optional<NavigationReque
 {
     FRAMELOADER_RELEASE_LOG_FORWARDABLE(FrameLoaderLoadFrameLoadRequest);
 
+    if (FILE* file = diagnosticTraceFile("jsurl")) {
+        fprintf(file, "jsurl: load(FrameLoadRequest) entered, url=%s\n", request.resourceRequest().url().string().utf8().data());
+        fclose(file);
+    }
+
     m_errorOccurredInLoading = false;
 
     if (m_inStopAllLoaders || m_inClearProvisionalLoadForPolicyCheck)
@@ -1971,6 +1976,21 @@ void FrameLoader::load(FrameLoadRequest&& request, std::optional<NavigationReque
     }
 
     m_provisionalLoadHappeningInAnotherProcess = false;
+
+    // carnelian: a ui-initiated load of a javascript: url (a url bar paste) must execute the
+    // script in the current document. this entry point used to fall through to the
+    // document-loader path below, which cannot fetch the javascript: scheme and failed
+    // silently - the omnibox javascript: no-op. loadWithNavigationAction is the only path
+    // that executes javascript: urls (its protocolIsJavaScript branch), so route there.
+    // the document's content security policy still gets its say inside that branch.
+    if (request.resourceRequest().url().protocolIsJavaScript()) {
+        if (FILE* file = diagnosticTraceFile("jsurl"))
+            fprintf(file, "jsurl: load(FrameLoadRequest) javascript branch, url=%s\n", request.resourceRequest().url().string().utf8().data());
+        auto shouldTreatAsContinuingLoad = request.shouldTreatAsContinuingLoad();
+        NavigationAction action { request, NavigationType::Other };
+        loadWithNavigationAction(WTF::move(request.resourceRequest()), WTF::move(action), FrameLoadType::Standard, { }, AllowNavigationToInvalidURL::Yes, shouldTreatAsContinuingLoad, ShouldRestoreFromBackForwardCache::No, std::nullopt);
+        return;
+    }
 
     if (request.shouldCheckNewWindowPolicy()) {
         NavigationAction action { request, NavigationType::Other };
@@ -2031,11 +2051,25 @@ void FrameLoader::loadWithNavigationAction(ResourceRequest&& request, Navigation
 
     m_errorOccurredInLoading = false;
     if (request.url().protocolIsJavaScript() && !action.isInitialFrameSrcLoad()) {
+        if (FILE* file = diagnosticTraceFile("jsurl")) {
+            fprintf(file, "jsurl: loadWithNavigationAction javascript branch, url=%s requester=%d initialFrameSrc=%d\n",
+                request.url().string().utf8().data(), action.requester() ? 1 : 0, action.isInitialFrameSrcLoad() ? 1 : 0);
+            fclose(file);
+        }
         if (auto requester = action.requester(); requester && requester->documentIdentifier) {
             if (RefPtr requestingDocument = Document::allDocumentsMap().get(requester->documentIdentifier); requestingDocument && requestingDocument->contentSecurityPolicy()) {
-                if (!protect(requestingDocument->contentSecurityPolicy())->allowJavaScriptURLs(protect(m_frame->document())->url().string(), { }, request.url().string(), nullptr))
+                if (!protect(requestingDocument->contentSecurityPolicy())->allowJavaScriptURLs(protect(m_frame->document())->url().string(), { }, request.url().string(), nullptr)) {
+                    if (FILE* file = diagnosticTraceFile("jsurl")) {
+                        fprintf(file, "jsurl: CSP blocked the javascript url\n");
+                        fclose(file);
+                    }
                     return completionHandler();
+                }
             }
+        }
+        if (FILE* file = diagnosticTraceFile("jsurl")) {
+            fprintf(file, "jsurl: executing\n");
+            fclose(file);
         }
         executeJavaScriptURL(request.url(), action);
         return completionHandler();
@@ -4427,6 +4461,11 @@ void FrameLoader::executeJavaScriptURL(const URL& url, const NavigationAction& a
 {
     ASSERT(url.protocolIsJavaScript());
 
+    if (FILE* file = diagnosticTraceFile("jsurl")) {
+        fprintf(file, "jsurl: executeJavaScriptURL entered, url=%s\n", url.string().utf8().data());
+        fclose(file);
+    }
+
     bool isFirstNavigationInFrame = false;
     if (!m_stateMachine.committedFirstRealDocumentLoad()) {
         m_stateMachine.advanceTo(FrameLoaderStateMachine::DisplayingInitialEmptyDocumentPostCommit);
@@ -5319,6 +5358,12 @@ void FrameLoader::dispatchGlobalObjectAvailableInAllWorlds()
 
 void FrameLoader::didChangeTitle(DocumentLoader* loader)
 {
+    if (FILE* file = diagnosticTraceFile("jsurl")) {
+        fprintf(file, "jsurl: frameLoader didChangeTitle loader=%p m_documentLoader=%p match=%d title='%s'\n",
+            static_cast<void*>(loader), static_cast<void*>(m_documentLoader.get()), loader == m_documentLoader ? 1 : 0,
+            loader->title().string.utf8().data());
+        fclose(file);
+    }
     m_client->didChangeTitle(loader);
 
     if (loader == m_documentLoader) {

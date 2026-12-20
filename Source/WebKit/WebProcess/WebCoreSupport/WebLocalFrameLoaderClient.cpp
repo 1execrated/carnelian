@@ -26,6 +26,9 @@
 #include "config.h"
 #include "WebLocalFrameLoaderClient.h"
 
+#include <cstdio>
+#include <cstdlib>
+
 #include "APIInjectedBundleFormClient.h"
 #include "APIInjectedBundlePageLoaderClient.h"
 #include "APIInjectedBundlePageResourceLoadClient.h"
@@ -631,6 +634,14 @@ void WebLocalFrameLoaderClient::dispatchDidStartProvisionalLoad()
 void WebLocalFrameLoaderClient::dispatchDidReceiveTitle(const StringWithDirection& title)
 {
     static constexpr unsigned maxTitleLength = 1000; // Closest power of 10 above the W3C recommendation for Title length.
+
+    // carnelian jsurl trace, 2026.12.20: TU-local helper, same pattern as WebPageProxy's.
+    struct JSTitleDiagTrace { static FILE* file(const char* topic) { static const char* directory = getenv("WEBKIT_TRACE_DIR"); if (!directory || !*directory) return nullptr; char path[1024]; snprintf(path, sizeof(path), "%s/%s.txt", directory, topic); return fopen(path, "a"); } };
+    if (FILE* file = JSTitleDiagTrace::file("jsurl"))
+    {
+        fprintf(file, "jsurl: web dispatchDidReceiveTitle title='%s'\n", title.string.utf8().data());
+        fclose(file);
+    }
 
     RefPtr webPage = m_frame->page();
     if (!webPage)

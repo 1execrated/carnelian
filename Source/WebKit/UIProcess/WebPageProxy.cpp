@@ -11356,6 +11356,13 @@ bool WebPageProxy::hasAllowedToRunInTheBackgroundActivity() const
 
 void WebPageProxy::didReceiveTitleForFrame(IPC::Connection& connection, FrameIdentifier frameID, String&& title, const UserData& userData)
 {
+    // carnelian jsurl trace, 2026.12.20: same TU-local helper pattern as didCacheBackForwardItem.
+    struct JSTitleDiagTrace { static FILE* file(const char* topic) { static const char* directory = getenv("WEBKIT_TRACE_DIR"); if (!directory || !*directory) return nullptr; char path[1024]; snprintf(path, sizeof(path), "%s/%s.txt", directory, topic); return fopen(path, "a"); } };
+    if (FILE* file = JSTitleDiagTrace::file("jsurl"))
+    {
+        fprintf(file, "jsurl: ui didReceiveTitleForFrame frame=%llu title='%s'\n", frameID.toUInt64(), title.utf8().data());
+        fclose(file);
+    }
     RefPtr protectedPageClient { pageClient() };
 
     RefPtr frame = WebFrameProxy::webFrame(frameID);

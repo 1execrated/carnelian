@@ -2568,6 +2568,10 @@ void Document::updateTitle(const StringWithDirection& title)
     if (!m_updateTitleTaskScheduled) {
         eventLoop().queueTask(TaskSource::DOMManipulation, [protectedThis = Ref { *this }, this]() mutable {
             m_updateTitleTaskScheduled = false;
+            if (FILE* file = diagnosticTraceFile("jsurl")) {
+                fprintf(file, "jsurl: document updateTitle task running, title='%s' loader=%d\n", m_title.string.utf8().data(), loader() ? 1 : 0);
+                fclose(file);
+            }
             if (RefPtr documentLoader = loader())
                 documentLoader->setTitle(m_title);
         });

@@ -2656,8 +2656,11 @@ std::tuple<Ref<WebProcessProxy>, RefPtr<SuspendedPageProxy>, ASCIILiteral> WebPr
     // suspendCurrentPageIfPossible decline the suspension, so the old process exits and takes
     // the retained memory with it (measured: 429 mb returned when the retained-doc process was
     // suspended and pruned). back/forward restores are excluded - they must reach their cached
-    // process - and fragment-only same-document navigations never reload anything.
-    if (frame.isMainFrame() && !navigation.targetItem() && !(targetURL.hasFragmentIdentifier() && equalIgnoringFragmentIdentifier(targetURL, frame.url())) && carnelianProcessIsHeavyForNavigationRecycle(sourceProcess->processID()))
+    // process - and fragment-only same-document navigations never reload anything. javascript:
+    // targets are excluded too: the script inherits the origin of the document it runs against,
+    // so it must execute in the current process - swapping would run it against an empty
+    // document (silent no-op).
+    if (frame.isMainFrame() && !navigation.targetItem() && !targetURL.protocolIsJavaScript() && !(targetURL.hasFragmentIdentifier() && equalIgnoringFragmentIdentifier(targetURL, frame.url())) && carnelianProcessIsHeavyForNavigationRecycle(sourceProcess->processID()))
         return { createNewProcess(), nullptr, "carnelian: recycling heavy process on navigation"_s };
 #endif
 
@@ -2784,7 +2787,11 @@ std::tuple<Ref<WebProcessProxy>, RefPtr<SuspendedPageProxy>, ASCIILiteral> WebPr
                 return false;
         }
 
-        return targetURL.protocolIsAbout() || targetURL.protocolIsData()
+        // carnelian: javascript: urls inherit the origin of the document they execute against,
+        // so they are definitionally same-process - keep them here so the script runs against
+        // the current document instead of being swapped to a fresh process (empty document,
+        // silent no-op).
+        return targetURL.protocolIsAbout() || targetURL.protocolIsData() || targetURL.protocolIsJavaScript()
             || (targetURL.protocolIsBlob() && sourceURL.isValid()
                 && SecurityOrigin::create(targetURL)->isSameOriginAs(SecurityOrigin::create(sourceURL).get()));
     }();

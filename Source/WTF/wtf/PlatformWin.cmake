@@ -50,8 +50,11 @@ if (USE_GSTREAMER)
     )
 
     # a gtk hack normally exports these for the webcore gstreamer headers, the win port has none.
-    # glib/GLibExtras.h was deleted upstream in the roll to wpewebkit-2.54.3 and its contents are elsewhere now.
+    # glib/GLibExtras.h stays listed on this line: the header is still in the tree here and
+    # gstreamercommon.h and the wtf glib sources still include it, only the roll line deleted
+    # it upstream, so dropping the entry here broke every TU that includes gstreamercommon.h.
     list(APPEND WTF_PUBLIC_HEADERS
+        glib/GLibExtras.h
         glib/GMallocString.h
         glib/GRefPtr.h
         glib/GSpanExtras.h

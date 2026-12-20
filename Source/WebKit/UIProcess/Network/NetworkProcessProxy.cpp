@@ -368,7 +368,7 @@ void NetworkProcessProxy::getNetworkProcessConnection(WebProcessProxy& webProces
         .sharedPreferencesForWebProcess = *webProcessProxy.sharedPreferencesForWebProcess(),
         // the web process's os pid, so the network process can push a handle into it rather than leave it to
         // pull one out, which a sandboxed web process cannot do
-        .webProcessPID = webProcessProxy.processID(),
+        .webProcessPID = static_cast<uint32_t>(webProcessProxy.processID()),
 #if ENABLE(IPC_TESTING_API)
         .ignoreInvalidMessageForTesting = webProcessProxy.ignoreInvalidMessageForTesting(),
 #endif

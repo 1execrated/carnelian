@@ -98,6 +98,9 @@
 #include "WebUserContentControllerProxy.h"
 #include "WebsiteDataStore.h"
 #include "WebsiteDataStoreParameters.h"
+#if PLATFORM(WIN)
+#include "win/HeavyProcessRecycle.h"
+#endif
 #include <JavaScriptCore/JSCInlines.h>
 #include <WebCore/GamepadProvider.h>
 #include <WebCore/MockRealtimeMediaSourceCenter.h>
@@ -2643,6 +2646,20 @@ std::tuple<Ref<WebProcessProxy>, RefPtr<SuspendedPageProxy>, ASCIILiteral> WebPr
 
     if (m_automationSession && !siteIsolationEnabled)
         return { WTF::move(sourceProcess), nullptr, "An automation session is active"_s };
+
+#if PLATFORM(WIN)
+    // carnelian row 58 floor (M:/plan/issues.md addendum 4): recycle a heavy outgoing process on
+    // any top-level navigation. upstream keeps site-less targets (about:, data:) and same-site
+    // navigations in the source process, so the process that hosted a heavy page never exits and
+    // its retained documents - native refs no cache prune and no gc can reach - pin hundreds of
+    // mb until the process dies. swapping here moves the new page to a fresh process and lets
+    // suspendCurrentPageIfPossible decline the suspension, so the old process exits and takes
+    // the retained memory with it (measured: 429 mb returned when the retained-doc process was
+    // suspended and pruned). back/forward restores are excluded - they must reach their cached
+    // process - and fragment-only same-document navigations never reload anything.
+    if (frame.isMainFrame() && !navigation.targetItem() && !(targetURL.hasFragmentIdentifier() && equalIgnoringFragmentIdentifier(targetURL, frame.url())) && carnelianProcessIsHeavyForNavigationRecycle(sourceProcess->processID()))
+        return { createNewProcess(), nullptr, "carnelian: recycling heavy process on navigation"_s };
+#endif
 
     // Redirects to a different scheme for which the client has registered their own custom handler.
     // We need to process swap so that we end up with a fresh navigation instead of a redirect, so

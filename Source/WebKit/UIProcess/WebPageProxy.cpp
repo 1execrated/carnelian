@@ -163,6 +163,9 @@
 #include "WebBackForwardList.h"
 #include "WebBackForwardListFrameItem.h"
 #include "WebBackForwardListItem.h"
+#if PLATFORM(WIN)
+#include "win/HeavyProcessRecycle.h"
+#endif
 #include "WebBackForwardListMessages.h"
 #include "WebContextMenuItem.h"
 #include "WebContextMenuProxy.h"
@@ -1588,6 +1591,22 @@ bool WebPageProxy::suspendCurrentPageIfPossible(API::Navigation& navigation, con
     LOG_WITH_STREAM(ProcessSwapping, stream << "WebPageProxy "_s << identifier().toUInt64() << " created suspended page "_s << suspendedPage->loggingString() << " for process pid "_s << m_legacyMainFrameProcess->processID() << ", back/forward item "_s << (fromItem ? fromItem->identifier().toString() : "0"_s));
 
     protect(backForwardCache())->addEntry(*fromItem, WTF::move(suspendedPage));
+
+#if PLATFORM(WIN)
+    // carnelian row 58 floor (M:/plan/issues.md addendum 4): a heavy outgoing process must not
+    // linger as a suspended page - suspension keeps it alive with its retained documents until
+    // the entry's 30 minute expiration, and those documents hold native refs no prune and no gc
+    // can reach. the entry was just created through the normal path, so removing it again takes
+    // the well-trodden teardown route (entry destruction drops the SuspendedPageProxy, teardown
+    // closes the page and removeSuspendedPageProxy -> maybeShutDown exits the process once
+    // commitProvisionalPage drops the old WebPage) - the same route the pressure prune uses,
+    // measured returning 429 mb when the retained-doc process exited. back/forward to the page
+    // becomes a reload, the accepted ceiling-first tradeoff; light processes keep the cache.
+    if (carnelianProcessIsHeavyForNavigationRecycle(m_legacyMainFrameProcess->processID())) {
+        WEBPAGEPROXY_RELEASE_LOG(ProcessSwapping, "suspendCurrentPageIfPossible: immediately reaping heavy process pid %i (carnelian row 58 recycle)", m_legacyMainFrameProcess->processID());
+        protect(backForwardCache())->removeEntry(*fromItem);
+    }
+#endif
 
     return true;
 }

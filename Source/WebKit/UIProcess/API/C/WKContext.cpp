@@ -43,6 +43,7 @@
 #include "WKRetainPtr.h"
 #include "WKString.h"
 #include "WKWebsiteDataStoreRef.h"
+#include "WebBackForwardCache.h"
 #include "WebContextInjectedBundleClient.h"
 #include "WebFrameProxy.h"
 #include "WebPageProxy.h"
@@ -600,6 +601,18 @@ void WKContextHandleMemoryPressure(WKContextRef contextRef)
         return;
 
     Ref processPool = *WebKit::toImpl(contextRef);
+    // row 58, 2026.12.20: drop the ui-side back/forward cache before asking the processes to
+    // release. each entry's destruction sends ClearCachedPage to every process (destroying the
+    // web-side cached document) and tears down its SuspendedPageProxy, and
+    // WebProcessProxy::removeSuspendedPageProxy -> maybeShutDown shuts the suspended process
+    // down once its last suspended page is gone. without this the suspended processes keep
+    // their cached documents until the entry's 30 minute expiration timer: measured on
+    // youtube watch -> about:blank cycles, ~400-500 mb of residue per cycle, web process
+    // count 1 -> 2 -> 3, tree private working set 498 -> 921 -> 1345 mb in three cycles,
+    // over the 1 gb ceiling (M:/logs/tw-cycles1.log). the shell only calls this when the
+    // tree crosses 85% of the ceiling, so back/forward becoming a reload under pressure is
+    // the accepted tradeoff (the ceiling comes first).
+    processPool->backForwardCache().pruneToSize(0);
     // One message per live web process. Which page gives up what is the web process's call - it knows which pages are
     // on screen - and on windows it logs the private working set before and after, so the answer is measurable.
     for (Ref process : processPool->processes())

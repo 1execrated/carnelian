@@ -88,6 +88,10 @@ size_t pas_compact_heap_reservation_guard_size = 16;
 uintptr_t pas_compact_heap_reservation_base = 0;
 size_t pas_compact_heap_reservation_available_size = 0;
 size_t pas_compact_heap_reservation_bump = 0;
+/* single-front allocator: nothing is ever handed out from the top, so top_bump stays at
+   available_size and the enumerator's bump <= top_bump <= available_size invariant holds.
+   pas_root.c and pas_enumerator.c still read the symbol, it must exist. */
+size_t pas_compact_heap_reservation_top_bump = 0;
 
 #if PAS_PLATFORM(PLAYSTATION) || PAS_OS(WINDOWS)
 uintptr_t pas_compact_heap_reservation_committed = 0;
@@ -135,6 +139,7 @@ pas_aligned_allocation_result pas_compact_heap_reservation_try_allocate(size_t s
         pas_compact_heap_reservation_available_size =
             pas_compact_heap_reservation_size - pas_compact_heap_reservation_guard_size;
         pas_compact_heap_reservation_bump = pas_compact_heap_reservation_guard_size;
+        pas_compact_heap_reservation_top_bump = pas_compact_heap_reservation_available_size;
     }
 
     reservation_end = pas_compact_heap_reservation_base + pas_compact_heap_reservation_available_size;

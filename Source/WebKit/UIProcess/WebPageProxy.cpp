@@ -27,6 +27,9 @@
 #include "config.h"
 #include "WebPageProxy.h"
 
+#include <cstdlib>
+#include <ctime>
+
 #include "APIArray.h"
 #include "APIAttachment.h"
 #include "APIContentWorld.h"
@@ -11359,10 +11362,39 @@ bool WebPageProxy::hasAllowedToRunInTheBackgroundActivity() const
 // from its main run loop (opt-in: WEBKIT_MAINTHREAD_WATCHDOG=1, log file via WEBKIT_TRACE_DIR). if heartbeats
 // stop, the renderer main thread ran no task - the row 60 freeze class (main thread trapped inside
 // NtUserMsgWaitForMultipleObjectsEx). the ui-side timer logs gap start/continuation and recovery with url.
-static bool mainThreadWatchdogArmed()
+// carnelian row 60 watchdog arming level (2026.12.20): 0 = off, 1 = detect+log (verified smoke),
+// 2 = detect + recycle the frozen process past the threshold (design: M:/plan/issues.md row 60 addendum 4).
+static unsigned mainThreadWatchdogLevel()
 {
     const char* armed = getenv("WEBKIT_MAINTHREAD_WATCHDOG");
-    return armed && *armed == '1';
+    if (!armed || !*armed)
+        return 0;
+    return static_cast<unsigned>(atoi(armed));
+}
+
+static bool mainThreadWatchdogArmed()
+{
+    return mainThreadWatchdogLevel() >= 1;
+}
+
+static double mainThreadWatchdogRecycleSeconds()
+{
+    const char* value = getenv("WEBKIT_MAINTHREAD_WATCHDOG_RECYCLE_SECONDS");
+    if (value && *value) {
+        double seconds = atof(value);
+        if (seconds >= 15)
+            return seconds;
+    }
+    return 60;
+}
+
+// wall-clock timestamp for watchdog log lines (occ6 showed elapsed-only lines force reconstruction).
+static void mainThreadWatchdogTimestamp(char* buffer, size_t size)
+{
+    const std::time_t now = std::time(nullptr);
+    std::tm local;
+    localtime_s(&local, &now);
+    snprintf(buffer, size, "%02d:%02d:%02d", local.tm_hour, local.tm_min, local.tm_sec);
 }
 
 static FILE* mainThreadWatchdogTraceFile()
@@ -11403,7 +11435,8 @@ void WebPageProxy::mainThreadHeartbeat(IPC::Connection&, uint64_t seq)
     if (m_mainThreadWatchdogInGap) {
         m_mainThreadWatchdogInGap = false;
         if (FILE* file = mainThreadWatchdogTraceFile()) {
-            fprintf(file, "wd: RECOVERED after %.1fs gap seq=%llu url=%s\n", gapSeconds, (unsigned long long)seq, pageLoadState().url().string().utf8().data());
+            char timestamp[16]; mainThreadWatchdogTimestamp(timestamp, sizeof(timestamp));
+        fprintf(file, "%s wd: RECOVERED after %.1fs gap seq=%llu url=%s\n", timestamp, gapSeconds, (unsigned long long)seq, pageLoadState().url().string().utf8().data());
             fclose(file);
         }
     }
@@ -11431,10 +11464,42 @@ void WebPageProxy::mainThreadWatchdogTimerFired()
     if (elapsed < 10)
         return;
     if (FILE* file = mainThreadWatchdogTraceFile()) {
-        fprintf(file, "wd: %s no main-thread heartbeat for %.1fs lastSeq=%llu url=%s\n", m_mainThreadWatchdogInGap ? "GAP-CONTINUED" : "GAP-START", elapsed, (unsigned long long)m_lastMainThreadHeartbeatSeq, pageLoadState().url().string().utf8().data());
+        char timestamp[16]; mainThreadWatchdogTimestamp(timestamp, sizeof(timestamp));
+        fprintf(file, "%s wd: %s no main-thread heartbeat for %.1fs lastSeq=%llu url=%s\n", timestamp, m_mainThreadWatchdogInGap ? "GAP-CONTINUED" : "GAP-START", elapsed, (unsigned long long)m_lastMainThreadHeartbeatSeq, pageLoadState().url().string().utf8().data());
         fclose(file);
     }
     m_mainThreadWatchdogInGap = true;
+
+    // carnelian row 60 mitigation level 2 (2026.12.20): the trapped main thread cannot be woken (occ4 wake
+    // test: posted thread messages are accepted but do not wake it; it is not suspended), so the only
+    // response is process-level. past the recycle threshold, terminate the frozen process and re-issue the
+    // load once the termination has been processed, so a fresh process comes up and the page's own restore
+    // logic resumes. guards: visible pages only (a legitimately suspended background process also stops
+    // heartbeating now that ui timers work, row 61), running process only, and the deferred reload
+    // re-checks hasRunningProcess so a page that recovered or closed in the meantime is left alone.
+    if (mainThreadWatchdogLevel() < 2 || !isViewVisible() || !hasRunningProcess())
+        return;
+    const double recycleAfter = mainThreadWatchdogRecycleSeconds();
+    if (elapsed < recycleAfter)
+        return;
+    URL url = pageLoadState().url();
+    if (FILE* file = mainThreadWatchdogTraceFile()) {
+        char timestamp[16]; mainThreadWatchdogTimestamp(timestamp, sizeof(timestamp));
+        fprintf(file, "%s wd: RECYCLE gap=%.1fs threshold=%.0fs lastSeq=%llu url=%s\n", timestamp, elapsed, recycleAfter, (unsigned long long)m_lastMainThreadHeartbeatSeq, url.string().utf8().data());
+        fclose(file);
+    }
+    legacyMainFrameProcess().terminate();
+    RunLoop::mainSingleton().dispatchAfter(2_s, [weakThis = WeakPtr { *this }, url] {
+        RefPtr page = weakThis.get();
+        if (!page || page->hasRunningProcess())
+            return;
+        if (FILE* file = mainThreadWatchdogTraceFile()) {
+            char timestamp[16]; mainThreadWatchdogTimestamp(timestamp, sizeof(timestamp));
+            fprintf(file, "%s wd: RECYCLE-RELOAD url=%s\n", timestamp, url.string().utf8().data());
+            fclose(file);
+        }
+        page->loadRequest(WebCore::ResourceRequest { URL { url } });
+    });
 }
 
 void WebPageProxy::didReceiveTitleForFrame(IPC::Connection& connection, FrameIdentifier frameID, String&& title, const UserData& userData)

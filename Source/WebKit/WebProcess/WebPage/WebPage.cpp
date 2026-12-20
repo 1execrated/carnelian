@@ -788,8 +788,9 @@ WebPage::WebPage(PageIdentifier pageID, WebPageCreationParameters&& parameters)
 #endif
 {
     // carnelian main-thread watchdog, 2026.12.20 (row 60): opt-in 2 s heartbeat to the ui process so it can
-    // detect a renderer main thread that runs no task - env is inherited from the ui process.
-    if (const char* armed = getenv("WEBKIT_MAINTHREAD_WATCHDOG"); armed && *armed == '1') {
+    // detect a renderer main thread that runs no task - env is inherited from the ui process. any level >= 1
+    // arms the heartbeat (level 2 additionally recycles past the ui-side threshold).
+    if (const char* armed = getenv("WEBKIT_MAINTHREAD_WATCHDOG"); armed && atoi(armed) >= 1) {
         m_mainThreadHeartbeatTimer.startRepeating(2_s);
         if (FILE* file = MainThreadWatchdogWebTrace::file("mainthread-watchdog-web")) {
             fprintf(file, "wd-web: ctor armed=1 heartbeat timer started page=%llu\n", (unsigned long long)pageID.toUInt64());

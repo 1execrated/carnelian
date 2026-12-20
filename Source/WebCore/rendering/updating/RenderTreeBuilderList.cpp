@@ -119,41 +119,6 @@ void RenderTreeBuilder::List::updateItemMarker(RenderListItem& listItemRenderer)
 
     RefPtr styleImage = style.listStyleImage().tryStyleImage();
     auto hasListStyle = !style.listStyleType().isNone() || (styleImage && !styleImage->errorOccurred());
-<<<<<<< HEAD
-    if ((markerContentEnabled && newStyle.content().isNone()) || (!markerHasContent && !hasListStyle)) {
-        destroyExistingMarker();
-        return;
-    }
-
-    // A list-style-position change moves the marker between two structurally different placements: an outside marker is
-    // excluded and attaches directly to the list item, while an inside one is ordinary inline content that needs an
-    // anonymous block when the list item's other children are block level. Only attach() makes that call, and it is not
-    // consulted when the marker's parent happens to be unchanged, so rebuild rather than patch the placement in place.
-    auto shouldBuildInlineMarker = newStyle.listStylePosition() == ListStylePosition::Inside;
-
-    if (WeakPtr inlineMarker = listItemRenderer.markerRenderer(); inlineMarker && !listItemRenderer.markerBox()) {
-        auto contentChanged = inlineMarker->style().content() != newStyle.content();
-        if (shouldBuildInlineMarker && !contentChanged) {
-            adjustStyleForInlineMarker(newStyle);
-            inlineMarker->setStyle(WTF::move(newStyle));
-            RenderTreeUpdater::GeneratedContent::updateStyleForContentRenderers(*inlineMarker, inlineMarker->style());
-            m_builder.addListItemNeedingMarkerUpdate(listItemRenderer);
-            return;
-        }
-        m_builder.destroyAndCleanUpAnonymousWrappers(*inlineMarker, { });
-    }
-
-    if (auto* markerRenderer = listItemRenderer.markerBox(); markerRenderer && markerRenderer->style().listStylePosition() != newStyle.listStylePosition())
-        m_builder.destroyAndCleanUpAnonymousWrappers(*markerRenderer, { });
-
-    if (auto* markerRenderer = listItemRenderer.markerBox()) {
-        auto contentChanged = markerRenderer->style().content() != newStyle.content() || markerRenderer->style().unicodeBidi() != newStyle.unicodeBidi()
-            || markerRenderer->style().listStyleType() != newStyle.listStyleType() || markerRenderer->style().listStyleImage() != newStyle.listStyleImage();
-        markerRenderer->setStyle(WTF::move(newStyle));
-        // list-style-type, the counter style it resolves to and the writing mode all decide the marker's text.
-        m_builder.addListItemNeedingMarkerUpdate(listItemRenderer);
-
-=======
     if (markerSuppressesContent || (!markerHasContent && !hasListStyle)) {
         if (auto* marker = listItemRenderer.markerRenderer())
             m_builder.destroy(*marker);
@@ -167,7 +132,6 @@ void RenderTreeBuilder::List::updateItemMarker(RenderListItem& listItemRenderer)
         // Tear down any existing generated content while the current style still permits children:
         // setStyle below may flip canHaveChildren() to false (content: normal/none), and destroying
         // the container afterwards would trip the detach assertion.
->>>>>>> 201708edbb1 ([List] do not build a marker's style when the marker is suppressed anyway)
         if (contentChanged) {
             if (auto* existingContainer = markerRenderer->contentContainer())
                 m_builder.destroy(*existingContainer);

@@ -28,6 +28,7 @@
 #include "RenderChildIterator.h"
 #include "RenderElementInlines.h"
 #include "RenderImage.h"
+#include "PseudoElement.h"
 #include "RenderListOutsideMarker.h"
 #include "RenderMenuList.h"
 #include "RenderMultiColumnFlow.h"
@@ -99,20 +100,32 @@ void RenderTreeBuilder::List::updateItemMarker(RenderListItem& listItemRenderer)
         return;
     }
 
-    auto newStyle = listItemRenderer.computeMarkerStyle();
     auto markerContentEnabled = listItemRenderer.document().settings().cssMarkerContentEnabled();
-    auto markerHasContent = listMarkerHasContent(newStyle, listItemRenderer.document());
 
     // css-content-3: `content: none` on the ::marker suppresses the marker box entirely, regardless
     // of list-style-type/image. Otherwise (css-lists-3 §3.3) a non-normal `content` generates the
     // marker box even without a list-style-image/type; only suppress when there is nothing to show.
     // (Gated on the CSSMarkerContent feature; when disabled, `content` on ::marker is ignored.)
+    //
+    // Both halves of that decision read values the item's own style already carries, so decide it before
+    // computeMarkerStyle(): that call copies a whole computed style, and on a document whose list items have no
+    // marker to show - any `list-style: none` reset - the copy was made and thrown away for every item on every
+    // style pass. `content` comes from the ::marker pseudo style when there is one, and computeMarkerStyle()
+    // returns the initial `normal` either way when there is not, so reading it here is the same answer.
+    const Style::ComputedStyle* markerPseudoStyle = nullptr;
+    if (auto* element = listItemRenderer.element(); element && !is<PseudoElement>(*element))
+        markerPseudoStyle = style.pseudoElementStyle({ PseudoElementType::Marker });
+    auto markerHasContent = markerContentEnabled && markerPseudoStyle && markerPseudoStyle->content().isData();
+    auto markerSuppressesContent = markerContentEnabled && markerPseudoStyle && markerPseudoStyle->content().isNone();
+
     RefPtr styleImage = style.listStyleImage().tryStyleImage();
     auto hasListStyle = !style.listStyleType().isNone() || (styleImage && !styleImage->errorOccurred());
-    if ((markerContentEnabled && newStyle.content().isNone()) || (!markerHasContent && !hasListStyle)) {
+    if (markerSuppressesContent || (!markerHasContent && !hasListStyle)) {
         destroyExistingMarker();
         return;
     }
+
+    auto newStyle = listItemRenderer.computeMarkerStyle();
 
     // A list-style-position change moves the marker between two structurally different placements: an outside marker is
     // excluded and attaches directly to the list item, while an inside one is ordinary inline content that needs an

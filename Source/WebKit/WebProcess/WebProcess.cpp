@@ -35,6 +35,25 @@ inline FILE* diagnosticTraceFile(const char* topic)
     static const char* directory = getenv("WEBKIT_TRACE_DIR");
     if (!directory || !*directory)
         return nullptr;
+    // Optional allowlist: WEBKIT_TRACE_TOPICS="seek-log,stage2-bridge" restricts writing to the named
+    // topics only, so a cheap trace can be captured without the per-frame topics file I/O perturbing
+    // the timing being measured. Unset means every topic is written, exactly as before.
+    static const char* topics = getenv("WEBKIT_TRACE_TOPICS");
+    if (topics && *topics) {
+        size_t topicLength = strlen(topic);
+        bool allowed = false;
+        for (const char* token = topics; *token && !allowed;) {
+            const char* comma = strchr(token, ',');
+            size_t tokenLength = comma ? static_cast<size_t>(comma - token) : strlen(token);
+            if (tokenLength == topicLength && !strncmp(token, topic, topicLength))
+                allowed = true;
+            if (!comma)
+                break;
+            token = comma + 1;
+        }
+        if (!allowed)
+            return nullptr;
+    }
     char path[1024];
     snprintf(path, sizeof(path), "%s/%s.txt", directory, topic);
     return fopen(path, "a");
@@ -54,6 +73,25 @@ inline FILE* diagnosticTraceFile(const char* topic)
     static const char* directory = getenv("WEBKIT_TRACE_DIR");
     if (!directory || !*directory)
         return nullptr;
+    // Optional allowlist: WEBKIT_TRACE_TOPICS="seek-log,stage2-bridge" restricts writing to the named
+    // topics only, so a cheap trace can be captured without the per-frame topics file I/O perturbing
+    // the timing being measured. Unset means every topic is written, exactly as before.
+    static const char* topics = getenv("WEBKIT_TRACE_TOPICS");
+    if (topics && *topics) {
+        size_t topicLength = strlen(topic);
+        bool allowed = false;
+        for (const char* token = topics; *token && !allowed;) {
+            const char* comma = strchr(token, ',');
+            size_t tokenLength = comma ? static_cast<size_t>(comma - token) : strlen(token);
+            if (tokenLength == topicLength && !strncmp(token, topic, topicLength))
+                allowed = true;
+            if (!comma)
+                break;
+            token = comma + 1;
+        }
+        if (!allowed)
+            return nullptr;
+    }
     char path[1024];
     snprintf(path, sizeof(path), "%s/%s.txt", directory, topic);
     return fopen(path, "a");

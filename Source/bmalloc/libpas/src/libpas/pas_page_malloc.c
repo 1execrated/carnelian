@@ -175,6 +175,22 @@ static int carnelianTraceTopicAllowed(const char* topic)
 }
 
 #define PAS_TRACE_LARGE_VIRTUAL_ALLOC_BYTES (256u * 1024u)
+/* carnelian: WEBKIT_TRACE_ALLOC_MIN overrides the minimum traced allocation size in bytes, so a
+   diagnostic run can cover a whole memstat bucket (e.g. 65536 covers all of 64k-1m) without a
+   rebuild. Default keeps the historical 256 kb; unset or unparsable means the default. The static
+   is zero-initialized (constant) and filled on first use - a runtime initializer would not compile
+   as C. */
+static SIZE_T pas_trace_large_virtual_min_bytes(void)
+{
+    static SIZE_T minimum = 0;
+    if (!minimum) {
+        const char* env = getenv("WEBKIT_TRACE_ALLOC_MIN");
+        minimum = (env && *env) ? (SIZE_T)strtoull(env, NULL, 10) : 0;
+        if (!minimum)
+            minimum = (SIZE_T)PAS_TRACE_LARGE_VIRTUAL_ALLOC_BYTES;
+    }
+    return minimum;
+}
 void pas_trace_large_virtual_alloc(DWORD allocation_type, SIZE_T size, LPVOID requested, void* result)
 {
     const char* directory;
@@ -184,7 +200,7 @@ void pas_trace_large_virtual_alloc(DWORD allocation_type, SIZE_T size, LPVOID re
     USHORT count;
     USHORT i;
 
-    if (size < PAS_TRACE_LARGE_VIRTUAL_ALLOC_BYTES)
+    if (size < pas_trace_large_virtual_min_bytes())
         return;
     directory = getenv("WEBKIT_TRACE_DIR");
     if (!directory || !*directory)
@@ -230,7 +246,7 @@ void pas_trace_large_virtual_free(const char* op, SIZE_T size, LPVOID ptr)
     USHORT count;
     USHORT i;
 
-    if (size < PAS_TRACE_LARGE_VIRTUAL_ALLOC_BYTES)
+    if (size < pas_trace_large_virtual_min_bytes())
         return;
     directory = getenv("WEBKIT_TRACE_DIR");
     if (!directory || !*directory)

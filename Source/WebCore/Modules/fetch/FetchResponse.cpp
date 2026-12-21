@@ -473,6 +473,9 @@ void FetchResponse::Loader::didReceiveData(const SharedBuffer& buffer)
     CheckedRef consumer = response->body().consumer();
     if (!source->isPulling()) {
         consumer->append(buffer);
+        // carnelian: fetchbuf - this is the real network data path for loader-driven responses
+        // (FetchResponse::receivedData is not called here), so the backlog growth is logged here.
+        response->logFetchbufIfDue("recv");
         return;
     }
 

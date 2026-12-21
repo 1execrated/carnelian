@@ -793,7 +793,7 @@ static gboolean webKitWebSrcQuery(GstBaseSrc* baseSrc, GstQuery* query)
         result = TRUE;
     }
 
-    if (!result && GST_QUERY_TYPE(query) == GST_QUERY_CONVERT) {
+    if (!result && GST_QUERY_TYPE(query) == GST_QUERY_CONVERT && !g_getenv("WEBKIT_NO_CONVERT_ANSWER")) {
         // carnelian row 30 (2026.12.20): basesrc answers a TIME-format seek by converting the seek
         // segment to bytes through a convert query on this pad, and the basesrc default query
         // returns FALSE for convert - so every time-format seek that reached this source died with

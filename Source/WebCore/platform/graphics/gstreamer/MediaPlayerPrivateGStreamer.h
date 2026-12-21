@@ -485,7 +485,7 @@ protected:
     // a device that the driver dropped takes the decoder with it, and the only repair is a new decoder on a new
     // device, which is what this does: READY and back up, bounded to four times a session and never twice inside
     // four seconds.
-    void restartAfterWCDeviceLoss();
+    bool restartAfterWCDeviceLoss();
     unsigned m_wcLossCount { 0 };
     unsigned m_wcDeviceLossRecoveries { 0 };
     MonotonicTime m_wcLastDeviceLossRecovery;

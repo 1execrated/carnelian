@@ -3072,6 +3072,31 @@ void MediaPlayerPrivateGStreamer::handleMessage(GstMessage* message)
             return;
         }
 
+#if PLATFORM(WIN) && USE(GRAPHICS_LAYER_WC)
+        // a gpu driver reset (TDR) removes the decoder's device with everything else on the adapter; the decoder
+        // then fails its output allocation and the push error reaching this handler is a plain
+        // GST_STREAM_ERROR_FAILED that names no device (measured on this box: nvlddmkm event 153 in the same
+        // second, d3d12h264dec "Couldn't allocate output buffer" 4 ms after DeviceRemovedReason 0x887a0006).
+        // when the decoder dies before handing a frame to the bridge, the bridge never meets the dead device and
+        // its loss count never moves, so the push-path recovery above cannot fire — this wires the same bounded
+        // recovery to the bus error itself. the bridge exists only once a frame was handed over, so a file that
+        // never played still gets its page error; restartAfterWCDeviceLoss is bounded (four a session, four
+        // seconds apart) and answers false when it refuses, in which case the error falls through to the page as
+        // before. every attempt is logged, so a genuinely broken file still ends in the page error once the
+        // retries are spent — nothing is swallowed silently.
+        static const bool deviceLossRecoveryDisabled = getenv("WEBKIT_NO_DEVICE_LOSS_RECOVERY");
+        if (!deviceLossRecoveryDisabled && player && !player->isLooping() && m_wcFrameBridge
+            && g_error_matches(err.get(), GST_STREAM_ERROR, GST_STREAM_ERROR_FAILED)) {
+            m_wcLossCount = m_wcFrameBridge->m_lossCount;
+            stage2BridgeLog("DEVICE LOST recovery requested from bus error loss=%u pos=%.2f: %s from %s\n",
+                m_wcLossCount, m_cachedPosition.toDouble(), err->message, GST_OBJECT_NAME(GST_MESSAGE_SRC(message)));
+            if (restartAfterWCDeviceLoss()) {
+                g_free(errorDebug);
+                return;
+            }
+        }
+#endif
+
         if (g_error_matches(err.get(), GST_STREAM_ERROR, GST_STREAM_ERROR_DECRYPT_NOKEY)) {
             GST_DEBUG_OBJECT(pipeline(), "Ignoring decryption no-key error, the MediaKeySession will emit an updated keystatuses event");
             break;
@@ -5658,7 +5683,7 @@ void MediaPlayerPrivateGStreamer::pushFrameToWCPlatformLayer(GRefPtr<GstSample>&
     source->Release();
 }
 
-void MediaPlayerPrivateGStreamer::restartAfterWCDeviceLoss()
+bool MediaPlayerPrivateGStreamer::restartAfterWCDeviceLoss()
 {
     // bounded twice: four recoveries in a session, and never two inside four seconds. a driver that removes the
     // device every few seconds is a broken driver, and a player that restarts the pipeline forever would hide it.
@@ -5668,7 +5693,7 @@ void MediaPlayerPrivateGStreamer::restartAfterWCDeviceLoss()
     if (m_wcDeviceLossRecoveries >= maxDeviceLossRecoveries
         || (!m_wcLastDeviceLossRecovery.isNaN() && now - m_wcLastDeviceLossRecovery < deviceLossCooldown)) {
         stage2BridgeLog("DEVICE LOST recovery refused loss=%u recoveries=%u (bounded)\n", m_wcLossCount, m_wcDeviceLossRecoveries);
-        return;
+        return false;
     }
     ++m_wcDeviceLossRecoveries;
     m_wcLastDeviceLossRecovery = now;
@@ -5690,12 +5715,20 @@ void MediaPlayerPrivateGStreamer::restartAfterWCDeviceLoss()
         if (!m_isPaused)
             changePipelineState(GST_STATE_PLAYING);
         stage2BridgeLog("DEVICE LOST recovery done loss=%u path=mse-pipeline-restart\n", m_wcLossCount);
-        return;
+        return true;
     }
+    // a loss that lands mid-seek must not leave the player believing a seek is still in flight after the
+    // restart: the new pipeline has no pending seek, and a stale flag would hold seeking=1 (and the position
+    // at the old target) until some later message happened to clear it. the loop recovery in handleMessage
+    // clears the same three flags for the same reason.
+    m_isEndReached = false;
+    m_isSeeking = false;
+    m_isSeekPending = false;
     setPlaybinURL(m_url);
     if (!m_isPaused)
         changePipelineState(GST_STATE_PLAYING);
     stage2BridgeLog("DEVICE LOST recovery done loss=%u path=pipeline-restart url=%s\n", m_wcLossCount, m_url.string().utf8().data());
+    return true;
 }
 
 void MediaPlayerPrivateGStreamer::checkWCBridgeProgress()

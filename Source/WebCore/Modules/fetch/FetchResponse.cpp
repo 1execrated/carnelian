@@ -49,6 +49,40 @@
 #include <wtf/text/MakeString.h>
 #include <wtf/TZoneMallocInlines.h>
 
+// carnelian: fetchbuf diagnostic topic. Opt-in like every other trace: set WEBKIT_TRACE_DIR (and
+// optionally WEBKIT_TRACE_TOPICS=fetchbuf) to get one line per second per fetch response with the
+// engine-side buffering state - consumer backlog bytes and byte-stream queue bytes/entries - so a
+// run can show whether retained memory lives in engine buffers or in page-held references.
+// Same guarded helper pattern as the other WebCore trace sites.
+#ifndef WEBKIT_DIAGNOSTIC_TRACE_FILE
+#define WEBKIT_DIAGNOSTIC_TRACE_FILE
+inline FILE* diagnosticTraceFile(const char* topic)
+{
+    static const char* directory = getenv("WEBKIT_TRACE_DIR");
+    if (!directory || !*directory)
+        return nullptr;
+    static const char* topics = getenv("WEBKIT_TRACE_TOPICS");
+    if (topics && *topics) {
+        size_t topicLength = strlen(topic);
+        bool allowed = false;
+        for (const char* token = topics; *token && !allowed;) {
+            const char* comma = strchr(token, ',');
+            size_t tokenLength = comma ? static_cast<size_t>(comma - token) : strlen(token);
+            if (tokenLength == topicLength && !strncmp(token, topic, topicLength))
+                allowed = true;
+            if (!comma)
+                break;
+            token = comma + 1;
+        }
+        if (!allowed)
+            return nullptr;
+    }
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/%s.txt", directory, topic);
+    return fopen(path, "a");
+}
+#endif
+
 namespace WebCore {
 
 WTF_MAKE_TZONE_ALLOCATED_IMPL(FetchResponseBodyLoader);
@@ -587,6 +621,7 @@ void FetchResponse::consumeBodyAsStream()
             stop();
             return;
         }
+        logFetchbufIfDue("start");
         readableStreamSource->resolvePullPromise();
     }
 }
@@ -594,6 +629,7 @@ void FetchResponse::consumeBodyAsStream()
 void FetchResponse::closeStream()
 {
     ASSERT(m_readableStreamSource);
+    logFetchbufIfDue("close", true);
     Ref { *m_readableStreamSource }->close();
     m_readableStreamSource = nullptr;
 }
@@ -621,6 +657,7 @@ void FetchResponse::feedStream()
             stop();
             return;
         }
+        logFetchbufIfDue("feed");
         if (!shouldCloseStream) {
             readableStreamSource->resolvePullPromise();
             return;
@@ -629,6 +666,30 @@ void FetchResponse::feedStream()
         return;
 
     closeStream();
+}
+
+// carnelian: fetchbuf diagnostic topic implementation. Rate-limited to one line per second per
+// response unless forced (close/done), so the data path pays only a clock read per call.
+void FetchResponse::logFetchbufIfDue(const char* event, bool force)
+{
+    auto now = MonotonicTime::now();
+    if (!force && m_lastFetchbufLog && now - m_lastFetchbufLog < 1_s)
+        return;
+    FILE* file = diagnosticTraceFile("fetchbuf");
+    if (!file)
+        return;
+    m_lastFetchbufLog = now;
+    size_t queueTotal = 0;
+    size_t queueEntries = 0;
+    if (m_readableStreamSource) {
+        if (auto* controller = m_readableStreamSource->controller()) {
+            queueTotal = controller->queueTotalSizeForTracing();
+            queueEntries = controller->queueEntryCountForTracing();
+        }
+    }
+    fprintf(file, "fetchbuf event=%s buffered=%zu queueTotal=%zu queueEntries=%zu loading=%d\n",
+        event, body().consumer().bufferedSizeForTracing(), queueTotal, queueEntries, isLoading() ? 1 : 0);
+    fclose(file);
 }
 
 RefPtr<FragmentedSharedBuffer> FetchResponse::Loader::startStreaming()
@@ -716,7 +777,7 @@ void FetchResponse::didSucceed(const NetworkLoadMetrics& metrics)
         CheckedRef consumer = body().consumer();
         if (consumer->hasData())
             readableStreamSource->enqueue(consumer->takeAsArrayBuffer());
-
+        logFetchbufIfDue("done", true);
         closeStream();
     }
 
@@ -727,6 +788,7 @@ void FetchResponse::didSucceed(const NetworkLoadMetrics& metrics)
 void FetchResponse::receivedData(Ref<SharedBuffer>&& buffer)
 {
     protect(body().consumer())->append(buffer.get());
+    logFetchbufIfDue("recv");
 }
 
 ResourceResponse FetchResponse::resourceResponse() const

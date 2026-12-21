@@ -61,6 +61,8 @@ public:
     void append(const SharedBuffer&);
 
     bool hasData() const { return !!m_buffer; }
+    // carnelian: trace-only buffered-byte count for the fetchbuf diagnostic topic.
+    size_t bufferedSizeForTracing() const { return m_buffer ? m_buffer.size() : 0; }
     const FragmentedSharedBuffer* data() const LIFETIME_BOUND { return m_buffer.buffer(); }
     RefPtr<JSC::ArrayBuffer> asArrayBuffer();
     void setData(Ref<FragmentedSharedBuffer>&&);

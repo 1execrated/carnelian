@@ -101,6 +101,10 @@ public:
 
     bool isPulling() const { return m_pulling; }
 
+    // carnelian: trace-only queue stats for the fetchbuf diagnostic topic.
+    size_t queueTotalSizeForTracing() const { return m_queueTotalSize; }
+    size_t queueEntryCountForTracing() const { return m_queue.size(); }
+
     template<typename Visitor> void visitAdditionalChildrenInGCThread(Visitor&);
     template<typename Visitor> void visitDirectChildrenInGCThread(Visitor&);
 

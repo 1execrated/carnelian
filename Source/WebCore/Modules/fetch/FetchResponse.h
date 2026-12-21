@@ -34,6 +34,7 @@
 #include <WebCore/HTTPStatusCodes.h>
 #include <WebCore/ResourceResponse.h>
 #include <span>
+#include <wtf/MonotonicTime.h>
 #include <wtf/TZoneMalloc.h>
 #include <wtf/WeakPtr.h>
 
@@ -148,6 +149,11 @@ private:
     NODELETE const ResourceResponse& filteredResponse() const;
     void setNetworkLoadMetrics(const NetworkLoadMetrics& metrics) { m_networkLoadMetrics = metrics; }
     void closeStream();
+
+    // carnelian: fetchbuf diagnostic topic - rate-limited log of engine-side buffering
+    // (consumer backlog + byte-stream queue) so a run can show where retained bytes live.
+    void logFetchbufIfDue(const char* event, bool force = false);
+    MonotonicTime m_lastFetchbufLog;
 
     void addAbortSteps(Ref<AbortSignal>&&);
     void processReceivedError();

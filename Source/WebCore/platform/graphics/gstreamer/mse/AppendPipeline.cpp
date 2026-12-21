@@ -766,6 +766,11 @@ void AppendPipeline::resetParserState()
     if (!m_pipeline)
         return;
 
+    // carnelian: the flush below restarts the appsrc byte stream from position 0, so the
+    // absolute-base-data-offset rebase bookkeeping (see pushNewBuffer) restarts with it.
+    m_pushedDataBytes = 0;
+    m_moofFirstSeenStreamPositions.clear();
+
     // This function restores the GStreamer pipeline to the same state it was when the AppendPipeline constructor
     // finished. All previously enqueued data is lost and the demuxer is flushed, but retains the configuration from the
     // last received init segment, in accordance to the spec.
@@ -837,6 +842,11 @@ void AppendPipeline::resetElementsForChangeType()
 {
     ASSERT(isMainThread());
 
+    // carnelian: the appsrc is replaced below, so the byte stream restarts from position 0 and the
+    // absolute-base-data-offset rebase bookkeeping (see pushNewBuffer) restarts with it.
+    m_pushedDataBytes = 0;
+    m_moofFirstSeenStreamPositions.clear();
+
     auto type = sourceBufferPrivate().m_type;
     GST_INFO_OBJECT(pipeline(), "Replacing appsrc, typefind and demuxer for type change -> %s", type.raw().utf8());
 
@@ -856,8 +866,191 @@ void AppendPipeline::resetElementsForChangeType()
     setupDemuxing();
 }
 
+// carnelian: rebase of absolute tfhd base-data-offset on re-appended moofs.
+//
+// ffmpeg-default fMP4 (and other legacy packagers) write tfhd with base-data-offset-present set to
+// an ABSOLUTE file position and without default-base-is-moof. That is not "movie-fragment relative
+// addressing" (the MSE ISOBMFF byte stream format spec, section 4, says the user agent MUST run the
+// append error algorithm for such moofs), but it is widespread in practice and other browsers accept
+// it. In this pipeline it only works while the appended bytes sit at their original stream positions
+// (first append, in-order segment streaming): qtdemux computes sample positions as
+// base-data-offset + trun data-offset, so re-appending the same content at a different stream
+// position makes it read the wrong region - either a clean "sample data crosses atom boundary"
+// demux error or an append that never settles (SourceBuffer stuck updating forever).
+//
+// Fix, Chrome-style: remember the stream position where each legacy-addressed moof's bytes were
+// first seen, and when the same moof bytes show up again at a different position, shift every
+// absolute base-data-offset in it by the position delta (patched into a deep copy - the incoming
+// buffer wraps caller-owned JS ArrayBuffer memory). First-seen moofs are never modified, so
+// in-order streaming keeps its exact current behavior; only moved (re-appended) content is
+// rebased. Moofs without absolute base-data-offset (default-base-is-moof, i.e. all conformant
+// packager output) never participate. Limitations, all falling back to the previous behavior:
+// moofs split across two appends are not seen whole and are not rebased; the memory of first-seen
+// positions is capped so a pathological page cannot grow it without bound.
+static constexpr size_t carnelianMaxRememberedMoofs = 65536;
+
+struct CarnelianBaseOffsetPatch {
+    size_t offsetInBuffer;
+    uint64_t newValue;
+};
+
+static uint32_t carnelianReadBE32(const uint8_t* p)
+{
+    return (static_cast<uint32_t>(p[0]) << 24) | (static_cast<uint32_t>(p[1]) << 16) | (static_cast<uint32_t>(p[2]) << 8) | static_cast<uint32_t>(p[3]);
+}
+
+static uint64_t carnelianReadBE64(const uint8_t* p)
+{
+    return (static_cast<uint64_t>(carnelianReadBE32(p)) << 32) | carnelianReadBE32(p + 4);
+}
+
+static void carnelianWriteBE64(uint8_t* p, uint64_t value)
+{
+    p[0] = static_cast<uint8_t>(value >> 56);
+    p[1] = static_cast<uint8_t>(value >> 48);
+    p[2] = static_cast<uint8_t>(value >> 40);
+    p[3] = static_cast<uint8_t>(value >> 32);
+    p[4] = static_cast<uint8_t>(value >> 24);
+    p[5] = static_cast<uint8_t>(value >> 16);
+    p[6] = static_cast<uint8_t>(value >> 8);
+    p[7] = static_cast<uint8_t>(value);
+}
+
+static uint64_t carnelianMoofHash(const uint8_t* data, size_t size)
+{
+    // FNV-1a 64 over the whole moof box (header included).
+    uint64_t hash = 14695981039346656037ULL;
+    for (size_t i = 0; i < size; ++i) {
+        hash ^= data[i];
+        hash *= 1099511628211ULL;
+    }
+    return hash;
+}
+
+// Collect the file offsets (within the mapped buffer) of every absolute base-data-offset field in
+// the moof box spanning [moofStart, moofEnd), with their current values in newValue.
+static void carnelianScanMoofForAbsoluteBaseOffsets(const uint8_t* data, size_t moofStart, size_t moofEnd, Vector<CarnelianBaseOffsetPatch>& out)
+{
+    size_t p = moofStart;
+    while (p + 8 <= moofEnd) {
+        uint64_t boxSize = carnelianReadBE32(data + p);
+        size_t headerSize = 8;
+        if (boxSize == 1) {
+            if (p + 16 > moofEnd)
+                break;
+            boxSize = carnelianReadBE64(data + p + 8);
+            headerSize = 16;
+        } else if (boxSize == 0)
+            boxSize = moofEnd - p;
+        if (boxSize < headerSize || p + boxSize > moofEnd)
+            break;
+        if (!memcmp(data + p + 4, "traf", 4)) {
+            size_t trafEnd = p + boxSize;
+            size_t q = p + headerSize;
+            while (q + 8 <= trafEnd) {
+                uint64_t childSize = carnelianReadBE32(data + q);
+                size_t childHeaderSize = 8;
+                if (childSize == 1) {
+                    if (q + 16 > trafEnd)
+                        break;
+                    childSize = carnelianReadBE64(data + q + 8);
+                    childHeaderSize = 16;
+                } else if (childSize == 0)
+                    childSize = trafEnd - q;
+                if (childSize < childHeaderSize || q + childSize > trafEnd)
+                    break;
+                if (!memcmp(data + q + 4, "tfhd", 4) && childSize >= childHeaderSize + 16) {
+                    // tfhd payload: version(1) flags(3) track_ID(4), then base_data_offset(8) as the
+                    // first optional field when flags & 0x1. default-base-is-moof is flags & 0x020000.
+                    uint32_t flags = (static_cast<uint32_t>(data[q + childHeaderSize + 1]) << 16) | (static_cast<uint32_t>(data[q + childHeaderSize + 2]) << 8) | static_cast<uint32_t>(data[q + childHeaderSize + 3]);
+                    bool baseDataOffsetPresent = flags & 0x1;
+                    bool defaultBaseIsMoof = flags & 0x020000;
+                    if (baseDataOffsetPresent && !defaultBaseIsMoof)
+                        out.append({ q + childHeaderSize + 8, carnelianReadBE64(data + q + childHeaderSize + 8) });
+                }
+                q += childSize;
+            }
+        }
+        p += boxSize;
+    }
+}
+
+// Returns the buffer to push: the original when nothing needs rebasing, a patched deep copy when
+// re-appended legacy-addressed moofs were found. Records first-seen positions of legacy-addressed
+// moofs in firstSeen. streamBase is the stream position of byte 0 of this buffer.
+static GRefPtr<GstBuffer> carnelianRebaseReappendedMoofs(GRefPtr<GstBuffer>&& buffer, uint64_t streamBase, HashMap<uint64_t, uint64_t>& firstSeen, bool& didRebase)
+{
+    didRebase = false;
+    GstMapInfo info;
+    if (!gst_buffer_map(buffer.get(), &info, GST_MAP_READ))
+        return WTF::move(buffer);
+
+    Vector<CarnelianBaseOffsetPatch> patches;
+    const uint8_t* data = info.data;
+    size_t size = info.size;
+    size_t offset = 0;
+    while (offset + 8 <= size) {
+        uint64_t atomSize = carnelianReadBE32(data + offset);
+        size_t headerSize = 8;
+        if (atomSize == 1) {
+            if (offset + 16 > size)
+                break;
+            atomSize = carnelianReadBE64(data + offset + 8);
+            headerSize = 16;
+        } else if (atomSize == 0)
+            atomSize = size - offset;
+        if (atomSize < headerSize || offset + atomSize > size)
+            break; // malformed, or the atom continues in a later append: stop scanning.
+        if (!memcmp(data + offset + 4, "moof", 4)) {
+            Vector<CarnelianBaseOffsetPatch> absoluteBaseOffsets;
+            carnelianScanMoofForAbsoluteBaseOffsets(data, offset + headerSize, offset + atomSize, absoluteBaseOffsets);
+            if (!absoluteBaseOffsets.isEmpty()) {
+                uint64_t hash = carnelianMoofHash(data + offset, atomSize);
+                uint64_t streamPos = streamBase + offset;
+                auto it = firstSeen.find(hash);
+                if (it == firstSeen.end()) {
+                    if (firstSeen.size() < carnelianMaxRememberedMoofs)
+                        firstSeen.add(hash, streamPos);
+                } else if (it->value != streamPos) {
+                    uint64_t delta = streamPos - it->value;
+                    for (auto& patch : absoluteBaseOffsets) {
+                        patch.newValue += delta;
+                        patches.append(patch);
+                    }
+                }
+            }
+        }
+        offset += atomSize;
+    }
+    gst_buffer_unmap(buffer.get(), &info);
+
+    if (patches.isEmpty())
+        return WTF::move(buffer);
+
+    // The incoming buffer wraps caller-owned memory (the JS ArrayBuffer backing store), so the
+    // patched bytes must go into a deep copy.
+    GRefPtr<GstBuffer> copy = adoptGRef(gst_buffer_copy_deep(buffer.get()));
+    if (!copy)
+        return WTF::move(buffer);
+    GstMapInfo writeInfo;
+    if (!gst_buffer_map(copy.get(), &writeInfo, GST_MAP_READWRITE))
+        return WTF::move(buffer);
+    for (auto& patch : patches)
+        carnelianWriteBE64(writeInfo.data + patch.offsetInBuffer, patch.newValue);
+    gst_buffer_unmap(copy.get(), &writeInfo);
+    didRebase = true;
+    return copy;
+}
+
 void AppendPipeline::pushNewBuffer(GRefPtr<GstBuffer>&& buffer)
 {
+    ASSERT(isMainThread());
+    bool didRebase = false;
+    uint64_t streamBase = m_pushedDataBytes;
+    buffer = carnelianRebaseReappendedMoofs(WTF::move(buffer), streamBase, m_moofFirstSeenStreamPositions, didRebase);
+    m_pushedDataBytes += gst_buffer_get_size(buffer.get());
+    if (didRebase)
+        GST_DEBUG_OBJECT(pipeline(), "carnelian: rebased absolute base-data-offset(s) in re-appended moof(s) at stream base %" G_GUINT64_FORMAT, streamBase);
     GST_TRACE_OBJECT(pipeline(), "pushing data buffer %" GST_PTR_FORMAT, buffer.get());
     GstFlowReturn pushDataBufferRet = gst_app_src_push_buffer(GST_APP_SRC(m_appsrc.get()), buffer.leakRef());
     // Pushing buffers to appsrc can only fail if the appsrc is flushing, in EOS or stopped. Neither of these should

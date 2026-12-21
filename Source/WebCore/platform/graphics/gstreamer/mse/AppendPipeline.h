@@ -31,6 +31,7 @@
 #include <gst/gst.h>
 #include <mutex>
 #include <wtf/Condition.h>
+#include <wtf/HashMap.h>
 #include <wtf/TZoneMalloc.h>
 #include <wtf/Threading.h>
 
@@ -180,6 +181,12 @@ private:
 #endif
 
     AbortableTaskQueue m_taskQueue;
+
+    // carnelian: bookkeeping for the absolute-base-data-offset rebase in pushNewBuffer (see the
+    // comment there). Main thread only. Must be reset whenever the appsrc byte stream restarts
+    // from position 0 (resetParserState, resetElementsForChangeType).
+    uint64_t m_pushedDataBytes { 0 };
+    HashMap<uint64_t, uint64_t> m_moofFirstSeenStreamPositions;
 };
 
 } // namespace WebCore.

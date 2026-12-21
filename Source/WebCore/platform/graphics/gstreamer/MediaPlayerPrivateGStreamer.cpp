@@ -3244,6 +3244,7 @@ void MediaPlayerPrivateGStreamer::handleMessage(GstMessage* message)
         // The MediaPlayerPrivateGStreamer superclass now processes what it needs by calling updateStates() in handleMessage() for
         // GST_MESSAGE_STATE_CHANGED. However, subclasses still need to override asyncStateChangeDone() to do their own stuff.
         didPreroll();
+        fireWCResumeSeekIfPending();
         break;
     case GST_MESSAGE_STATE_CHANGED: {
         GstState newState;
@@ -3286,6 +3287,12 @@ void MediaPlayerPrivateGStreamer::handleMessage(GstMessage* message)
 
         if (!messageSourceIsPlaybin || m_isDelayingLoad)
             break;
+
+        // carnelian: the restarted pipeline enters its preroll here; this is the earliest point a
+        // seek is processed reliably, so the armed device-loss resume fires now rather than at
+        // async-done (which would cost a full extra preroll at position 0 first).
+        if (currentState == GST_STATE_READY && newState == GST_STATE_PAUSED)
+            fireWCResumeSeekIfPending();
 
         GST_DEBUG_OBJECT(pipeline(), "Changed state from %s to %s", gst_state_get_name(currentState), gst_state_get_name(newState));
 
@@ -5704,6 +5711,12 @@ bool MediaPlayerPrivateGStreamer::restartAfterWCDeviceLoss()
     ++m_wcDeviceLossRecoveries;
     m_wcLastDeviceLossRecovery = now;
     bool mediaSource = isMediaSource();
+    // carnelian: the position to resume from, captured before the teardown touches anything. the
+    // restarted pipeline otherwise re-prerolls from the start (measured on this box: after a loss
+    // the url path re-opens the file at 0 and the mse path jumps back to ~0 as well, e.g. title
+    // t= 1.8 -> 0.5 across an injected loss at pos=3.25), so without this the recovery silently
+    // rewinds the page.
+    MediaTime resumePosition = m_cachedPosition;
     stage2BridgeLog("DEVICE LOST recovery start loss=%u recoveries=%u mse=%d pos=%.2f ready=%d\n",
         m_wcLossCount, m_wcDeviceLossRecoveries, mediaSource ? 1 : 0, m_cachedPosition.toDouble(), static_cast<int>(m_readyState));
     // READY tears the decoder down and with it the device the decoder owned, and the way back up builds a new one.
@@ -5720,6 +5733,14 @@ bool MediaPlayerPrivateGStreamer::restartAfterWCDeviceLoss()
         m_isSeekPending = false;
         if (!m_isPaused)
             changePipelineState(GST_STATE_PLAYING);
+        if (!m_isPaused && resumePosition.isValid() && resumePosition > MediaTime::zeroTime()) {
+            // the state change alone re-prerolls from the start of the buffered data; arm the seek
+            // back to where the loss happened. it is fired from the first preroll signal after the
+            // restart (fireWCResumeSeekIfPending) - issued any earlier it is dropped while the
+            // pipeline is still coming up from READY.
+            m_wcPendingResumePosition = resumePosition;
+            stage2BridgeLog("DEVICE LOST resume pending to %.2f path=mse\n", resumePosition.toDouble());
+        }
         stage2BridgeLog("DEVICE LOST recovery done loss=%u path=mse-pipeline-restart\n", m_wcLossCount);
         return true;
     }
@@ -5733,8 +5754,35 @@ bool MediaPlayerPrivateGStreamer::restartAfterWCDeviceLoss()
     setPlaybinURL(m_url);
     if (!m_isPaused)
         changePipelineState(GST_STATE_PLAYING);
+    if (!m_isPaused && resumePosition.isValid() && resumePosition > MediaTime::zeroTime()) {
+        // the re-opened url starts at 0; arm the seek back to the position the loss happened at
+        // (fired from the first preroll signal, see fireWCResumeSeekIfPending).
+        m_wcPendingResumePosition = resumePosition;
+        stage2BridgeLog("DEVICE LOST resume pending to %.2f path=url\n", resumePosition.toDouble());
+    }
     stage2BridgeLog("DEVICE LOST recovery done loss=%u path=pipeline-restart url=%s\n", m_wcLossCount, m_url.string().utf8().data());
     return true;
+}
+
+void MediaPlayerPrivateGStreamer::fireWCResumeSeekIfPending()
+{
+    // carnelian: fires the position resume armed by restartAfterWCDeviceLoss. called from the first
+    // preroll signal after the restart (state-changed to paused, or async-done as the fallback); a
+    // seek sent while the pipeline is still coming up from READY is dropped (measured: playback
+    // restarted near 0 and the page position climbed from there instead of from the target).
+    if (!m_wcPendingResumePosition.isValid())
+        return;
+    MediaTime target = std::exchange(m_wcPendingResumePosition, MediaTime::invalidTime());
+    if (!m_pipeline || m_isPaused)
+        return;
+    // clamp to the seekable range only when it is already known and non-empty: early in the
+    // restarted pipeline's preroll maxTimeSeekable() still reads zero (measured on the mse path,
+    // where the clamp zeroed the resume target), and gstreamer clamps out-of-range seeks itself.
+    MediaTime seekable = maxTimeSeekable();
+    if (seekable.isValid() && seekable > MediaTime::zeroTime() && target > seekable)
+        target = seekable;
+    stage2BridgeLog("DEVICE LOST resume seek to %.2f fired\n", target.toDouble());
+    doSeek(SeekTarget { target }, m_playbackRate, false, false);
 }
 
 void MediaPlayerPrivateGStreamer::checkWCBridgeProgress()

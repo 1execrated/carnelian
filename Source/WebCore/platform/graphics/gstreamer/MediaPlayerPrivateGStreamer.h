@@ -486,6 +486,12 @@ protected:
     // device, which is what this does: READY and back up, bounded to four times a session and never twice inside
     // four seconds.
     bool restartAfterWCDeviceLoss();
+    // carnelian: position the restarted pipeline should seek back to, fired from the first preroll
+    // signal after the restart (state-changed to paused / async-done) - a seek issued any earlier is
+    // dropped while the pipeline is still coming up from READY (measured: the position landed back
+    // near 0 instead of at the target).
+    void fireWCResumeSeekIfPending();
+    MediaTime m_wcPendingResumePosition { MediaTime::invalidTime() };
     unsigned m_wcLossCount { 0 };
     unsigned m_wcDeviceLossRecoveries { 0 };
     MonotonicTime m_wcLastDeviceLossRecovery;

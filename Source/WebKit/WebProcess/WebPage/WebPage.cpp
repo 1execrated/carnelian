@@ -539,6 +539,26 @@
 #include <WebKitAdditions/WebPreferencesDefaultValuesAdditions.h>
 #endif
 
+// carnelian: WEBKIT_TRACE_TOPICS allowlist check for the TU-local MainThreadWatchdogWebTrace helper
+// in this file — same token-loop semantics as the guarded diagnosticTraceFile copies.
+static bool carnelianTraceTopicAllowed(const char* topic)
+{
+    static const char* topics = getenv("WEBKIT_TRACE_TOPICS");
+    if (!topics || !*topics)
+        return true;
+    size_t n = strlen(topic);
+    for (const char* t = topics; *t;) {
+        const char* comma = strchr(t, ',');
+        size_t len = comma ? static_cast<size_t>(comma - t) : strlen(t);
+        if (len == n && !strncmp(t, topic, n))
+            return true;
+        if (!comma)
+            break;
+        t = comma + 1;
+    }
+    return false;
+}
+
 namespace WebKit {
 using namespace WebCore;
 
@@ -651,11 +671,14 @@ static RefPtr<Frame> frameFromIdentifier(std::optional<FrameIdentifier> identifi
 
 // carnelian main-thread watchdog diagnostics (row 60), 2026.12.20: TU-local trace helper, same
 // pattern as the ui-side JSTitleDiagTrace. writes <WEBKIT_TRACE_DIR>/<topic>.txt.
+// 2026.12.21: now honors the WEBKIT_TRACE_TOPICS allowlist like the guarded diagnosticTraceFile copies.
 struct MainThreadWatchdogWebTrace {
     static FILE* file(const char* topic)
     {
         static const char* directory = getenv("WEBKIT_TRACE_DIR");
         if (!directory || !*directory)
+            return nullptr;
+        if (!carnelianTraceTopicAllowed(topic))
             return nullptr;
         char path[1024];
         snprintf(path, sizeof(path), "%s/%s.txt", directory, topic);

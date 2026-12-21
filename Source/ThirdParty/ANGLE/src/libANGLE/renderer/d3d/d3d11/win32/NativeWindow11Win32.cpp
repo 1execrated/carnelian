@@ -18,15 +18,38 @@
 
 // carnelian diagnostic: opt-in trace (WEBKIT_TRACE_DIR/angle-present.txt, same topic file as
 // SwapChain11.cpp) so every run says which present model its swap chain was created with.
+#include <cstring>
 #include <cstdio>
 #include <cstdlib>
 
 namespace
 {
+// carnelian: honor the WEBKIT_TRACE_TOPICS allowlist (same token-loop semantics as the guarded
+// diagnosticTraceFile copies).
+static bool carnelianTraceTopicAllowed(const char* topic)
+{
+    static const char* topics = getenv("WEBKIT_TRACE_TOPICS");
+    if (!topics || !*topics)
+        return true;
+    size_t n = strlen(topic);
+    for (const char* t = topics; *t;) {
+        const char* comma = strchr(t, ',');
+        size_t len = comma ? static_cast<size_t>(comma - t) : strlen(t);
+        if (len == n && !strncmp(t, topic, n))
+            return true;
+        if (!comma)
+            break;
+        t = comma + 1;
+    }
+    return false;
+}
+
 FILE *carnelianNativeWindowTraceFile()
 {
     static const char *directory = getenv("WEBKIT_TRACE_DIR");
     if (!directory || !*directory)
+        return nullptr;
+    if (!carnelianTraceTopicAllowed("angle-present"))
         return nullptr;
     char path[1024];
     snprintf(path, sizeof(path), "%s/angle-present.txt", directory);

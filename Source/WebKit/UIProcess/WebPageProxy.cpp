@@ -561,6 +561,27 @@
 #include <WebKitAdditions/WebPageProxyAdditionsImpl.cpp>
 #endif
 
+// carnelian: WEBKIT_TRACE_TOPICS allowlist check for the TU-local trace helpers in this file
+// (JSTitleDiagTrace, BFCacheDiagTrace) — same token-loop semantics as the guarded
+// diagnosticTraceFile copies, so a cheap trace does not pay for per-title file I/O.
+static bool carnelianTraceTopicAllowed(const char* topic)
+{
+    static const char* topics = getenv("WEBKIT_TRACE_TOPICS");
+    if (!topics || !*topics)
+        return true;
+    size_t n = strlen(topic);
+    for (const char* t = topics; *t;) {
+        const char* comma = strchr(t, ',');
+        size_t len = comma ? static_cast<size_t>(comma - t) : strlen(t);
+        if (len == n && !strncmp(t, topic, n))
+            return true;
+        if (!comma)
+            break;
+        t = comma + 1;
+    }
+    return false;
+}
+
 namespace WebKit {
 
 using namespace WebCore;
@@ -11505,7 +11526,8 @@ void WebPageProxy::mainThreadWatchdogTimerFired()
 void WebPageProxy::didReceiveTitleForFrame(IPC::Connection& connection, FrameIdentifier frameID, String&& title, const UserData& userData)
 {
     // carnelian jsurl trace, 2026.12.20: same TU-local helper pattern as didCacheBackForwardItem.
-    struct JSTitleDiagTrace { static FILE* file(const char* topic) { static const char* directory = getenv("WEBKIT_TRACE_DIR"); if (!directory || !*directory) return nullptr; char path[1024]; snprintf(path, sizeof(path), "%s/%s.txt", directory, topic); return fopen(path, "a"); } };
+    // 2026.12.21: now honors the WEBKIT_TRACE_TOPICS allowlist like the guarded diagnosticTraceFile copies.
+    struct JSTitleDiagTrace { static FILE* file(const char* topic) { static const char* directory = getenv("WEBKIT_TRACE_DIR"); if (!directory || !*directory) return nullptr; if (!carnelianTraceTopicAllowed(topic)) return nullptr; char path[1024]; snprintf(path, sizeof(path), "%s/%s.txt", directory, topic); return fopen(path, "a"); } };
     if (FILE* file = JSTitleDiagTrace::file("jsurl"))
     {
         fprintf(file, "jsurl: ui didReceiveTitleForFrame frame=%llu title='%s'\n", frameID.toUInt64(), title.utf8().data());
@@ -22614,7 +22636,8 @@ void WebPageProxy::didCacheBackForwardItem(BackForwardItemIdentifier itemID, Com
 {
     // row 58 floor investigation, 2026.12.20: opt-in trace with a TU-local helper name so it
     // cannot collide with the guarded diagnosticTraceFile some headers define.
-    struct BFCacheDiagTrace { static FILE* file(const char* topic) { static const char* directory = getenv("WEBKIT_TRACE_DIR"); if (!directory || !*directory) return nullptr; char path[1024]; snprintf(path, sizeof(path), "%s/%s.txt", directory, topic); return fopen(path, "a"); } };
+    // 2026.12.21: now honors the WEBKIT_TRACE_TOPICS allowlist like the guarded copies.
+    struct BFCacheDiagTrace { static FILE* file(const char* topic) { static const char* directory = getenv("WEBKIT_TRACE_DIR"); if (!directory || !*directory) return nullptr; if (!carnelianTraceTopicAllowed(topic)) return nullptr; char path[1024]; snprintf(path, sizeof(path), "%s/%s.txt", directory, topic); return fopen(path, "a"); } };
     if (FILE* file = BFCacheDiagTrace::file("bfcache-ui"))
     {
         fprintf(file, "didCacheBackForwardItem item=%s page=%llu pid=%d\n", itemID.toString().utf8().data(), identifier().toUInt64(), legacyMainFrameProcess().processID());

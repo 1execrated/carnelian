@@ -130,6 +130,26 @@
 #include "WebExtensionControllerProxy.h"
 #endif
 
+// carnelian: WEBKIT_TRACE_TOPICS allowlist check for the TU-local JSTitleDiagTrace helper in this
+// file — same token-loop semantics as the guarded diagnosticTraceFile copies.
+static bool carnelianTraceTopicAllowed(const char* topic)
+{
+    static const char* topics = getenv("WEBKIT_TRACE_TOPICS");
+    if (!topics || !*topics)
+        return true;
+    size_t n = strlen(topic);
+    for (const char* t = topics; *t;) {
+        const char* comma = strchr(t, ',');
+        size_t len = comma ? static_cast<size_t>(comma - t) : strlen(t);
+        if (len == n && !strncmp(t, topic, n))
+            return true;
+        if (!comma)
+            break;
+        t = comma + 1;
+    }
+    return false;
+}
+
 #define PREFIX_PARAMETERS "%p - [webFrame=%p, webFrameID=%" PRIu64 ", webPage=%p, webPageID=%" PRIu64 "] WebLocalFrameLoaderClient::"
 #define WEBFRAME (&webFrame())
 #define WEBFRAMEID (webFrame().frameID().toUInt64())
@@ -636,7 +656,8 @@ void WebLocalFrameLoaderClient::dispatchDidReceiveTitle(const StringWithDirectio
     static constexpr unsigned maxTitleLength = 1000; // Closest power of 10 above the W3C recommendation for Title length.
 
     // carnelian jsurl trace, 2026.12.20: TU-local helper, same pattern as WebPageProxy's.
-    struct JSTitleDiagTrace { static FILE* file(const char* topic) { static const char* directory = getenv("WEBKIT_TRACE_DIR"); if (!directory || !*directory) return nullptr; char path[1024]; snprintf(path, sizeof(path), "%s/%s.txt", directory, topic); return fopen(path, "a"); } };
+    // 2026.12.21: now honors the WEBKIT_TRACE_TOPICS allowlist like the guarded diagnosticTraceFile copies.
+    struct JSTitleDiagTrace { static FILE* file(const char* topic) { static const char* directory = getenv("WEBKIT_TRACE_DIR"); if (!directory || !*directory) return nullptr; if (!carnelianTraceTopicAllowed(topic)) return nullptr; char path[1024]; snprintf(path, sizeof(path), "%s/%s.txt", directory, topic); return fopen(path, "a"); } };
     if (FILE* file = JSTitleDiagTrace::file("jsurl"))
     {
         fprintf(file, "jsurl: web dispatchDidReceiveTitle title='%s'\n", title.string.utf8().data());

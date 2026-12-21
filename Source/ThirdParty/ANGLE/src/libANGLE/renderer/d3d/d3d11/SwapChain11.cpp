@@ -17,15 +17,38 @@
 // with its size, so a present stall can be attributed to the driver queue, a swap chain realloc on
 // a size change, or work outside this call.
 #include <chrono>
+#include <cstring>
 #include <cstdio>
 #include <cstdlib>
 
 namespace
 {
+// carnelian: honor the WEBKIT_TRACE_TOPICS allowlist (same token-loop semantics as the guarded
+// diagnosticTraceFile copies).
+static bool carnelianTraceTopicAllowed(const char* topic)
+{
+    static const char* topics = getenv("WEBKIT_TRACE_TOPICS");
+    if (!topics || !*topics)
+        return true;
+    size_t n = strlen(topic);
+    for (const char* t = topics; *t;) {
+        const char* comma = strchr(t, ',');
+        size_t len = comma ? static_cast<size_t>(comma - t) : strlen(t);
+        if (len == n && !strncmp(t, topic, n))
+            return true;
+        if (!comma)
+            break;
+        t = comma + 1;
+    }
+    return false;
+}
+
 FILE *carnelianSwapChainTraceFile()
 {
     static const char *directory = getenv("WEBKIT_TRACE_DIR");
     if (!directory || !*directory)
+        return nullptr;
+    if (!carnelianTraceTopicAllowed("angle-present"))
         return nullptr;
     char path[1024];
     snprintf(path, sizeof(path), "%s/angle-present.txt", directory);
@@ -39,6 +62,8 @@ FILE *carnelianPresentTraceFile()
 {
     static const char *directory = getenv("WEBKIT_TRACE_DIR");
     if (!directory || !*directory)
+        return nullptr;
+    if (!carnelianTraceTopicAllowed("angle-present"))
         return nullptr;
     char path[1024];
     snprintf(path, sizeof(path), "%s/angle-present.txt", directory);

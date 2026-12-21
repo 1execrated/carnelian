@@ -150,6 +150,29 @@ static void virtual_query_checked(void* ptr, MEMORY_BASIC_INFORMATION* memInfo)
  * ------------------------------------------------------------------------------------------------------------ */
 #include <stdlib.h>
 #include <wchar.h>
+#include <string.h>
+
+/* carnelian: honor the WEBKIT_TRACE_TOPICS allowlist for the large-virtual-alloc trace topics, same
+ * token-loop semantics as the guarded diagnosticTraceFile copies. */
+static int carnelianTraceTopicAllowed(const char* topic)
+{
+    const char* topics = getenv("WEBKIT_TRACE_TOPICS");
+    const char* t;
+    size_t n;
+    if (!topics || !*topics)
+        return 1;
+    n = strlen(topic);
+    for (t = topics; *t;) {
+        const char* comma = strchr(t, ',');
+        size_t len = comma ? (size_t)(comma - t) : strlen(t);
+        if (len == n && !strncmp(t, topic, n))
+            return 1;
+        if (!comma)
+            break;
+        t = comma + 1;
+    }
+    return 0;
+}
 
 #define PAS_TRACE_LARGE_VIRTUAL_ALLOC_BYTES (256u * 1024u)
 void pas_trace_large_virtual_alloc(DWORD allocation_type, SIZE_T size, LPVOID requested, void* result)
@@ -165,6 +188,8 @@ void pas_trace_large_virtual_alloc(DWORD allocation_type, SIZE_T size, LPVOID re
         return;
     directory = getenv("WEBKIT_TRACE_DIR");
     if (!directory || !*directory)
+        return;
+    if (!carnelianTraceTopicAllowed("largevirtualalloc"))
         return;
     snprintf(path, sizeof(path), "%s/%s.txt", directory, "largevirtualalloc");
     file = fopen(path, "a");
@@ -209,6 +234,8 @@ void pas_trace_large_virtual_free(const char* op, SIZE_T size, LPVOID ptr)
         return;
     directory = getenv("WEBKIT_TRACE_DIR");
     if (!directory || !*directory)
+        return;
+    if (!carnelianTraceTopicAllowed("largevirtualfree"))
         return;
     snprintf(path, sizeof(path), "%s/%s.txt", directory, "largevirtualfree");
     file = fopen(path, "a");

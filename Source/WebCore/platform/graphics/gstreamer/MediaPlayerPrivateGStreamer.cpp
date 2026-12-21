@@ -3739,9 +3739,35 @@ void MediaPlayerPrivateGStreamer::determineContainerTypeFromCaps(const GstCaps* 
 void MediaPlayerPrivateGStreamer::configureUriDecodebin2(GstElement* element)
 {
     ASSERT(m_isLegacyPlaybin);
-    g_signal_connect(element, "autoplug-continue", G_CALLBACK(+[](GstElement*, GstPad*, GstCaps* caps, gpointer userData) -> gboolean {
+    g_signal_connect(element, "autoplug-continue", G_CALLBACK(+[](GstElement* uridecodebin, GstPad*, GstCaps* caps, gpointer userData) -> gboolean {
         auto player = reinterpret_cast<MediaPlayerPrivateGStreamer*>(userData);
         player->determineContainerTypeFromCaps(caps);
+        // carnelian 2026.12.21: 1080p60 webm crawls at ~20% of real time with idle CPU in every
+        // process (measured on frag-vp9-1080p60.webm; the identical bitstream in mp4 plays real
+        // time, a 400kbps webm re-encode plays fine, a 2.6Mbps one crawls, loop.webm 720p30 and
+        // d2-vp9-8.mkv 4k60 play fine). the processBufferingStats seekLog probe shows this
+        // uridecodebin's internal queue2 posting GST_MESSAGE_BUFFERING mode=STREAM percent=0
+        // continuously across the whole playback with m_isPipelinePlaying=false, so
+        // updateBufferingStatus holds the pipeline in buffering state; the queue's byte limit
+        // is derived from its rate estimate (7800 bytes = 16 ms at the detected 3.9 Mbps),
+        // smaller than one average frame, so the queue can never hold a frame. disable
+        // buffering on the uridecodebin and its in-memory queues for plain-url webm (this
+        // legacy-playbin path only serves non-MSE, non-mediastream, non-blob urls) so playback
+        // is not gated on percentages the in-memory queue cannot compute. seeking, looping and
+        // the row-30 loop matrix are unaffected (verified with loop.webm and the loop clips).
+        if (player->m_containerType == ContainerType::WebM) {
+            g_object_set(uridecodebin, "use-buffering", FALSE, nullptr);
+            GstIterator* queueIt = gst_bin_iterate_recurse(GST_BIN(uridecodebin));
+            GValue item = G_VALUE_INIT;
+            while (gst_iterator_next(queueIt, &item) == GST_ITERATOR_OK) {
+                GstElement* queueElement = GST_ELEMENT(g_value_get_object(&item));
+                if (queueElement && equal(unsafeSpan(G_OBJECT_TYPE_NAME(G_OBJECT(queueElement))), "GstQueue2"_s))
+                    g_object_set(queueElement, "use-buffering", FALSE, nullptr);
+                g_value_reset(&item);
+            }
+            g_value_unset(&item);
+            gst_iterator_free(queueIt);
+        }
         return TRUE;
     }), this);
 
